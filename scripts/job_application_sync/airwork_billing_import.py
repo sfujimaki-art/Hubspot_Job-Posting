@@ -23,6 +23,15 @@ CSV は 求人 × 期間全体 の 1 行 (日次ではない)。週ごとに (�
   空欄 = まだ取れていない、0 = 取れていて有料広告は無かった、と見分けられるようにする。
   取れていた実績の行を 0 で上書きはしない。求人を作る前の週には足さない。
 
+★schema_version 2 (2026-12-03、HR_HR docs/job-copy/media-performance-expansion-2026-12-02.md 4.1・4.3・4.5):
+  --schema 2 (または環境変数 AW_BILLING_SCHEMA=2) のときだけ。既定は今の 1。
+  ZIP の all・sponsor・organic の 3 つを読み、行の上の数 = all (合計、basis "total")、
+  sponsored = sponsor、organic = organic (課金は 0)。応募開始数も残す。
+  sponsor + organic = all にならない求人は、その求人ごと書かずに数える。
+  ★HR_HR の画面・サーバーが v2 を読めるようになる (段1) まで 2 で書かない (課金の表示が消える)。
+  要約の新しい2項目 (airwork_apply_starts_last4w・airwork_organic_applications_last4w) は
+  --new-summary のときだけ書く (HubSpot に項目を作ってから)。
+
 既定は dry-run (書かない)。--apply で書く。出力は件数のみ (名前は出さない)。
 
   HUBSPOT_ACCESS_TOKEN=... python scripts/job_application_sync/airwork_billing_import.py --limit 3
@@ -133,6 +142,88 @@ def sponsor_text_from_zip(path):
     return None
 
 
+# ---- schema_version 2: all / sponsor / organic ---------------------------------------------------
+
+V2_FIELDS = (("impressions", "表示回数"), ("clicks", "クリック数"), ("apply_starts", "応募開始数"),
+             ("applications", "応募数"), ("cost_yen", "利用金額"))
+V2_KINDS = ("all", "sponsor", "organic")
+NEW_SUMMARY = ["airwork_apply_starts_last4w", "airwork_organic_applications_last4w"]
+
+
+def texts_from_zip(path):
+    """ZIP -> {"all"|"sponsor"|"organic": CSV 本文}。無い種類は入らない。"""
+    out = {}
+    with zipfile.ZipFile(str(path)) as z:
+        for name in z.namelist():
+            base = name.rsplit("/", 1)[-1].lower()
+            kind = base.split("_", 1)[0]
+            if kind in V2_KINDS and base.endswith(".csv"):
+                out[kind] = z.read(name).decode("utf-8-sig")
+    return out
+
+
+def read_counts_csv(text, fallback_week):
+    """CSV 本文 -> {(ref, period_start): {"period_end", 5つの数}}。同じ参照番号・週は合算。"""
+    totals = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        ref = (row.get("参照番号") or "").strip()
+        if not ref:
+            continue
+        period = parse_period(row.get("抽出期間")) or fallback_week
+        if period is None:
+            continue
+        item = totals.setdefault((ref, period[0]), dict(
+            {"period_end": period[1]}, **{k: None for k, _ in V2_FIELDS}))
+        for key, col in V2_FIELDS:
+            item[key] = add_known(item[key], parse_number(row.get(col)))
+    return totals
+
+
+def _five(item, cost_zero=False):
+    d = {k: (item or {}).get(k) for k, _ in V2_FIELDS}
+    if cost_zero and d["cost_yen"] is None:
+        d["cost_yen"] = 0
+    return d
+
+
+def build_v2_row(start, end, total, sponsor, organic):
+    """3 つの CSV の数 -> v2 の行。合計が合わなければ None。
+
+    sponsor / organic の行が無いのは、ZIP は読めていてその種類の実績が無い = 0。
+    """
+    s = _five(sponsor) if sponsor else {k: 0 for k, _ in V2_FIELDS}
+    o = _five(organic, cost_zero=True) if organic else {k: 0 for k, _ in V2_FIELDS}
+    t = _five(total)
+    for key, _ in V2_FIELDS:
+        if round((t[key] or 0) - (s[key] or 0) - (o[key] or 0), 6) != 0:
+            return None
+    paid = (s["impressions"] or 0) > 0 or (s["cost_yen"] or 0) > 0
+    return {"period_start": start, "period_end": end, **t,
+            "sponsored": s, "organic": o, "no_paid_ads": not paid}
+
+
+def zero_row_v2(week_start):
+    start, end = week_from_dirname(week_start)
+    zero = {k: 0 for k, _ in V2_FIELDS}
+    return {"period_start": start, "period_end": end, **zero,
+            "sponsored": dict(zero), "organic": dict(zero), "no_paid_ads": True}
+
+
+def upgrade_row(row):
+    """v1 の行 -> v2 の形 (今の6項目はそのまま、足す項目は null)。v2 の行はそのまま。"""
+    if "apply_starts" in row:
+        return row
+    out = {k: row.get(k) for k in ("period_start", "period_end", "impressions", "clicks")}
+    out["apply_starts"] = None
+    out["applications"] = row.get("applications")
+    out["cost_yen"] = row.get("cost_yen")
+    out["sponsored"] = None
+    out["organic"] = None
+    if "no_paid_ads" in row:
+        out["no_paid_ads"] = row["no_paid_ads"]
+    return out
+
+
 def week_from_dirname(name):
     try:
         start = datetime.date.fromisoformat(name)
@@ -141,12 +232,16 @@ def week_from_dirname(name):
     return start.isoformat(), (start + datetime.timedelta(days=6)).isoformat()
 
 
-def load_dir(directory):
+def load_dir(directory, schema=1):
     """-> ({(login_id, ref): {period_start: row}}, stats).
 
     ログインIDは manifest で引く。引けない ZIP は unknown_account に数えて飛ばす。
     利用金額も表示回数も 0 / 欠損の週は残さない (インプレッションが無い = 配信実績なし)。
+    schema=2: all・sponsor・organic を読む。合計が合わない (口座, 参照番号) は
+      stats["sum_mismatch_keys"] に入れ、呼び出し側が書かない。
     """
+    if schema == 2:
+        return _load_dir_v2(directory)
     root = Path(directory)
     try:
         manifest = json.loads((root / MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -178,6 +273,53 @@ def load_dir(directory):
                     continue
                 out.setdefault((login, ref), {})[start] = item
     return out, stats
+
+
+def _load_dir_v2(directory):
+    root = Path(directory)
+    try:
+        manifest = json.loads((root / MANIFEST_NAME).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        manifest = {}
+    stats = collections.Counter()
+    bad_keys = set()
+    out = {}
+    for week_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        week = week_from_dirname(week_dir.name)
+        if week is None:
+            continue
+        for zpath in sorted(week_dir.glob("billing_*.zip")):
+            m = re.match(r"^billing_([0-9a-f]{8})_", zpath.name)
+            login = manifest.get(m.group(1)) if m else None
+            if not login:
+                stats["unknown_account"] += 1
+                continue
+            stats["files"] += 1
+            try:
+                texts = texts_from_zip(zpath)
+            except zipfile.BadZipFile:
+                stats["bad_zip"] += 1
+                continue
+            if set(texts) != set(V2_KINDS):
+                stats["missing_csv_kind"] += 1
+                continue
+            parts = {k: read_counts_csv(texts[k], week) for k in V2_KINDS}
+            for ref, start in sorted(set().union(*parts.values())):
+                total = parts["all"].get((ref, start))
+                row = build_v2_row(start, (total or {}).get("period_end") or week_from_dirname(start)[1],
+                                   total, parts["sponsor"].get((ref, start)),
+                                   parts["organic"].get((ref, start))) if total else None
+                if row is None:
+                    stats["sum_mismatch_rows"] += 1
+                    bad_keys.add((login, ref))
+                    continue
+                if not ((row["impressions"] or 0) > 0 or (row["cost_yen"] or 0) > 0):
+                    continue
+                out.setdefault((login, ref), {})[start] = row
+    stats["sum_mismatch_keys"] = len(bad_keys)
+    for key in bad_keys:
+        out.pop(key, None)
+    return out, stats, bad_keys
 
 
 def collected_weeks(directory):
@@ -247,16 +389,20 @@ def merge_rows(existing, new_rows):
     return [by_week[key] for key in sorted(by_week)]
 
 
-def build_collection(ref, rows, captured_at, existing):
+def build_collection(ref, rows, captured_at, existing, schema=1):
     """変化が無いときは captured_at を据え置く (再取込で書き込みを発生させない)。"""
-    if existing and existing.get("rows") == rows and existing.get("job_id") == ref:
+    if (existing and existing.get("rows") == rows and existing.get("job_id") == ref
+            and existing.get("schema_version") == schema):
         captured_at = existing.get("captured_at", captured_at)
+    if schema == 2:
+        return {"schema_version": 2, "source": "airwork", "job_id": ref,
+                "captured_at": captured_at, "basis": "total", "rows": rows}
     return {"schema_version": 1, "source": "airwork", "job_id": ref,
             "captured_at": captured_at, "rows": rows}
 
 
-def summarize(rows):
-    """人が読む要約。cpa は応募 0 のとき ''。"""
+def summarize(rows, new_summary=False):
+    """人が読む要約。cpa は応募 0 のとき ''。new_summary で v2 の2項目も足す。"""
     if not rows:
         return None
     latest = max(row["period_start"] for row in rows)
@@ -272,6 +418,10 @@ def summarize(rows):
         "airwork_cost_last_week": last.get("cost_yen") or 0,
         "airwork_last_week_start": latest,
         "airwork_cost_total": sum(row.get("cost_yen") or 0 for row in rows),
+        **({"airwork_apply_starts_last4w": sum(row.get("apply_starts") or 0 for row in last4),
+            "airwork_organic_applications_last4w": sum(
+                (row.get("organic") or {}).get("applications") or 0 for row in last4)}
+           if new_summary else {}),
     }
 
 
@@ -291,22 +441,29 @@ def norm(value):
         return text
 
 
-def plan_listing(ref, props, new_rows, captured_at, zero_rows=()):
+def plan_listing(ref, props, new_rows, captured_at, zero_rows=(), schema=1,
+                 new_summary=False):
     """-> 書くプロパティ (変化なしなら None)。
 
     zero_rows: 有料広告が無かった週の 0 の行。すでに行がある週 (取れていた実績) は上書きしない。
+    schema=2: 既存の v1 の行は v2 の形に作り直す (CSV がある週は新しい行で置き換わる)。
     """
     existing = parse_existing(props.get(PERF))
-    rows = merge_rows(existing, new_rows)
+    base = existing
+    if schema == 2 and existing:
+        base = dict(existing, rows=[upgrade_row(r) for r in existing.get("rows", [])
+                                    if isinstance(r, dict)])
+    rows = merge_rows(base, new_rows)
     have = {row["period_start"] for row in rows}
     extra = [z for z in zero_rows if z["period_start"] not in have]
     if extra:
         rows = merge_rows({"rows": rows}, extra)
-    collection = build_collection(ref, rows, captured_at, existing)
+    collection = build_collection(ref, rows, captured_at, existing, schema=schema)
     wanted = {PERF: json.dumps(collection, ensure_ascii=False, separators=(",", ":")),
-              **summarize(rows)}
+              **summarize(rows, new_summary=new_summary)}
+    keys = SUMMARY + (NEW_SUMMARY if new_summary else [])
     same = norm(props.get(PERF)) == norm(wanted[PERF]) and all(
-        norm(props.get(k)) == norm(wanted[k]) for k in SUMMARY)
+        norm(props.get(k)) == norm(wanted[k]) for k in keys)
     return None if same else wanted
 
 
@@ -366,7 +523,8 @@ class HubSpotClient:
             while True:
                 body = {"filterGroups": [{"filters": [
                     {"propertyName": PROP_REF, "operator": "IN", "values": chunk}]}],
-                    "properties": READ_PROPERTIES, "limit": 100}
+                    "properties": READ_PROPERTIES + list(getattr(self, "extra_props", [])),
+                    "limit": 100}
                 if after:
                     body["after"] = after
                 response = self.call("POST", f"/crm/v3/objects/{LISTINGS}/search", body)
@@ -390,7 +548,8 @@ class HubSpotClient:
                     {"propertyName": PROP_LOGIN, "operator": "IN", "values": chunk},
                     {"propertyName": PROP_STATUS, "operator": "EQ", "value": OPEN_STATUS},
                     {"propertyName": PROP_REF, "operator": "HAS_PROPERTY"}]}],
-                    "properties": READ_PROPERTIES + ["hs_createdate"], "limit": 100}
+                    "properties": READ_PROPERTIES + list(getattr(self, "extra_props", []))
+                    + ["hs_createdate"], "limit": 100}
                 if after:
                     body["after"] = after
                 response = self.call("POST", f"/crm/v3/objects/{LISTINGS}/search", body)
@@ -410,7 +569,7 @@ class HubSpotClient:
         return response.status_code in (200, 201, 204)
 
 
-def _zero_rows_for(records, weeks_by_login):
+def _zero_rows_for(records, weeks_by_login, schema=1):
     """公開中の LISTING ごとの 0 の行 -> ({(login, ref): [zero_row,...]}, {(login, ref): record}, ambiguous)。
 
     求人を作った週より前の週には足さない (まだ無かった求人に 0 を付けない)。
@@ -426,7 +585,8 @@ def _zero_rows_for(records, weeks_by_login):
             ambiguous.add(key)
             continue
         created = norm(props.get("hs_createdate"))[:10]
-        rows = [zero_row(w) for w in sorted(weeks_by_login[key[0]])
+        make = zero_row_v2 if schema == 2 else zero_row
+        rows = [make(w) for w in sorted(weeks_by_login[key[0]])
                 if not created or week_from_dirname(w)[1] >= created]
         if rows:
             zeros[key], recs[key] = rows, record
@@ -437,16 +597,25 @@ def _zero_rows_for(records, weeks_by_login):
 
 
 def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
-        empty_weeks=None):
+        empty_weeks=None, schema=1, new_summary=False):
     """zero_fill=True で、受け取りが済んだ週に有料広告が無かった公開中の求人へ 0 を書く。
 
     empty_weeks: {login_id: {週}} (「その週は実績なし」と分かった週。ZIP が無い週)。
+    schema=2: v2 で書く (all・sponsor・organic)。合計が合わない求人は書かない。
     """
-    data, load_stats = load_dir(directory)
+    bad_keys = set()
+    if schema == 2:
+        data, load_stats, bad_keys = load_dir(directory, schema=2)
+    else:
+        data, load_stats = load_dir(directory)
+    if new_summary:
+        hubspot.extra_props = list(NEW_SUMMARY)   # 要約の新しい2項目も読んで比べる
     captured_at = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stats = collections.Counter(files=load_stats.get("files", 0), pairs=len(data))
     errors = collections.Counter({k: v for k, v in load_stats.items()
-                                  if k in ("unknown_account", "bad_zip", "no_sponsor_csv")})
+                                  if k in ("unknown_account", "bad_zip", "no_sponsor_csv",
+                                           "missing_csv_kind", "sum_mismatch_rows",
+                                           "sum_mismatch_keys") and v})
     refs = sorted({ref for _, ref in data})
     by_key = match_records(hubspot.find_by_refs(refs), data.keys()) if refs else {}
     zeros, zero_recs = {}, {}
@@ -455,11 +624,14 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
         for login, ws in (empty_weeks or {}).items():
             weeks.setdefault(login, set()).update(ws)
         if weeks:
-            zeros, zero_recs, amb = _zero_rows_for(hubspot.open_listings(sorted(weeks)), weeks)
+            zeros, zero_recs, amb = _zero_rows_for(hubspot.open_listings(sorted(weeks)), weeks,
+                                                   schema=schema)
             if amb:
                 errors["ambiguous_key_open"] += amb
     pending = []
     for key in sorted(set(data) | set(zeros)):
+        if key in bad_keys:
+            continue      # 合計が合わない求人は 0 の行も含めて書かない
         if key in data:
             records = by_key.get(key, [])
             if not records:
@@ -474,7 +646,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
             record, real = zero_recs[key], []
         zrows = zeros.get(key, [])
         wanted = plan_listing(key[1], record.get("properties") or {}, real, captured_at,
-                              zero_rows=zrows)
+                              zero_rows=zrows, schema=schema, new_summary=new_summary)
         if wanted is None:
             stats["skipped_same"] += 1
             continue
@@ -491,7 +663,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
                 stats["written"] += len(chunk)
             else:
                 errors["hubspot_write_failed"] += len(chunk)
-    return {"mode": "apply" if apply else "dry-run", "files": stats["files"],
+    return {"mode": "apply" if apply else "dry-run", "schema": schema, "files": stats["files"],
             "pairs": stats["pairs"], "matched": stats["matched"],
             "unmatched": stats["unmatched"], "to_write": stats["to_write"],
             "written": stats["written"], "skipped_same": stats["skipped_same"],
@@ -510,7 +682,14 @@ def main(argv=None):
                         help="有料広告が無かった週に 0 を書かない (既定は書く)")
     parser.add_argument("--empty-file", default=DEFAULT_EMPTY_FILE,
                         help="「その週は実績なし」の記録 (aw_billing_empty.json)")
+    parser.add_argument("--schema", type=int, choices=[1, 2],
+                        default=int(os.environ.get("AW_BILLING_SCHEMA", "1") or "1"),
+                        help="書く形 (既定 1。2 は HR_HR が v2 を読めるようになってから)")
+    parser.add_argument("--new-summary", action="store_true",
+                        help="要約の新しい2項目も書く (HubSpot に項目を作ってから。--schema 2 のときだけ)")
     args = parser.parse_args(argv)
+    if args.new_summary and args.schema != 2:
+        parser.error("--new-summary は --schema 2 のときだけ")
     try:
         from dotenv import load_dotenv
         load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -523,7 +702,8 @@ def main(argv=None):
     try:
         summary = run(HubSpotClient(token), args.dir, apply=args.apply, limit=args.limit,
                       zero_fill=not args.no_zero_fill,
-                      empty_weeks=load_empty_weeks(args.empty_file))
+                      empty_weeks=load_empty_weeks(args.empty_file),
+                      schema=args.schema, new_summary=args.new_summary)
     except RuntimeError as error:
         print(json.dumps({"error": str(error)}))
         return 1
