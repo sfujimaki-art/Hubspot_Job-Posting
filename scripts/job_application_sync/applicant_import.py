@@ -18,7 +18,8 @@ Phase 0 確定事項 (docs/wbs_outputs/1.11.9_媒体CSV同期実装/Phase0_*.md)
 - 媒体求人ID は APPOINTMENT 側に持たない (LISTING側 id_hrhakkaa/id_airwork 検索でルックアップ)
 - AW LISTING は id_airwork + airwork_account_login_id の複合ユニーク
 - oubobaitaimei: HRハッカー / AirWork / jobギア / ジモティー / Indeed / ぶるる /
-                 エンゲージ / ジョブオプLite / 求人ボックス / ガテン系求人 / その他 / 未設定
+                 エンゲージ / ジョブオプLite / 求人ボックス / ガテン系求人 / その他 / 未設定 /
+                 リクロジメディア (2026-10-20 追加。reclogi_applicants.py が取り込む)
 
 CLI:
   --csv <path>    必須。応募CSV (cp932/utf-8 両対応試行)
@@ -57,6 +58,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -91,9 +93,10 @@ except ImportError:  # pragma: no cover — CIはスクリプト直実行
 
 DELIVERY_PIPELINE = "21596025"   # 納品管理PL
 # 取引から読む項目: 今の契約の属性 + 並べ替えの根拠 + 一次対応8項目(暗黙知)
+# consultant (コンサル担当・OWNER参照) はリクロジ行のシート1「担当CS」に使う (2026-10-20)
 DEAL_READ_PROPS = (["dealname", "contract_plan", "service1", "itijitaiou",
                     "dealstage", "pipeline", "contract_start_date", "createdate",
-                    DM.PROP_CODE, "hrhacker_shop_ids", "hubspot_owner_id"]
+                    DM.PROP_CODE, "hrhacker_shop_ids", "consultant", "hubspot_owner_id"]
                    + list(DM.ANMOKUCHI_PROPS))
 
 
@@ -124,6 +127,57 @@ def deal_current_props(deal_ids: list, deals: dict) -> dict:
     elif it == "false":
         out["ichijitaiounoumu"] = "不要"
     return out
+
+
+def consultant_owner_id(deal_ids: list, deals: dict) -> Optional[str]:
+    """「今の契約」(deal_current_props と同じ latest_live) の取引のコンサル担当 (owner ID)。
+    応募者の「担当コンサルタント」に名前を写すのに使う (2026-11-02 ユーザー指示:
+    応募者の担当者=取引担当者は残しつつ、コンサル担当も応募者に入れる)。純関数。
+    2026-11-12 から HR 応募の担当者 (hubspot_owner_id) もこの人にする
+    (applicant_owner_id・sync_appointment_owner)。"""
+    did = DM.latest_live(deal_ids, deals)
+    if not did:
+        return None
+    return str(deals[did].get("consultant") or "").strip() or None
+
+
+HR_MEDIA = "HRハッカー"
+AW_MEDIA = "AirWork"
+
+
+def applicant_owner_id(client, listing_id: Optional[str], media: str,
+                       login_id: str = "") -> Optional[str]:
+    """応募の Owner (hubspot_owner_id) に入れる人。求人が決まらなければ None。
+
+    HRハッカー (2026-11-12 ユーザー指示): 求人 → 取引群の「今の契約」(latest_live) の
+      **コンサル担当** (consultant) を直接入れる。担当の変更は取引で行っており、
+      求人の Owner は夜間に取引担当者へ合わせるだけなので今の担当ではないため。
+      コンサル担当が決まらない・無効なユーザーなら、従来どおり求人の Owner。
+    AirWork (2026-11-12 ユーザー指示、専用PCの版): 求人 → 取引群の「今の契約」の
+      **取引の担当者** (hubspot_owner_id)。決まらなければ未設定 (求人の Owner は使わない)。
+    その他の媒体: 従来どおり求人の Owner。
+    """
+    if not listing_id:
+        return None
+    if media == HR_MEDIA:
+        get_c = getattr(client, "get_listing_consultant", None)
+        cid = get_c(listing_id, media, login_id) if get_c else None
+        active = getattr(client, "owner_is_active", None)
+        if cid and (active is None or active(cid)):
+            return cid
+    elif media == AW_MEDIA:
+        get_d = getattr(client, "get_deal_owner", None)
+        if get_d:
+            return get_d(listing_id, media, login_id)
+    return client.get_listing_owner(listing_id)
+
+
+def owner_display_name(owner: dict) -> Optional[str]:
+    """owners API の1件 → 「姓名」(空白なし・NFKC)。部首の文字で入っている名前があるため NFKC。"""
+    name = (str(owner.get("lastName") or "").strip()
+            + str(owner.get("firstName") or "").strip())
+    name = unicodedata.normalize("NFKC", name).replace(" ", "").replace("　", "")
+    return name or None
 
 
 def anmokuchi_transfer_props(deal_ids: list, deals: dict,
@@ -179,10 +233,17 @@ def _load_aw_login_mail() -> None:
         except Exception:  # noqa: BLE001
             _AW_LOGIN_MAIL_CACHE.setdefault("__loaded__", "1")
 
-# ---- oubobaitaimei enum 値 (Phase 0 実測 12択) -----------------------------
+# ---- oubobaitaimei enum 値 (Phase 0 実測 12択 + リクロジメディア) -------------
+# 自社求人サイト reclogi.jp。求人はリクロジ専用の LISTING (id_reclogi) で引く
+# (2026-10-20 ユーザー決定: 媒体ごとに求人を分ける。HRハッカーの求人には紐付けない)
+RECLOGI_MEDIA = "リクロジメディア"
+# リクロジの応募の応募経路 (yingmujinglu)。ユーザーの指示は「もともとある自社媒体」だが
+# 選択肢は website/job_board/... しか無く未決。仮に website (自社サイト)。決まったらここだけ直す
+RECLOGI_YINGMUJINGLU = "website"
 OUBO_BAITAI_VALUES = {
     "HRハッカー", "AirWork", "jobギア", "ジモティー", "Indeed", "ぶるる",
     "エンゲージ", "ジョブオプLite", "求人ボックス", "ガテン系求人", "その他", "未設定",
+    RECLOGI_MEDIA,
 }
 
 # ---- 入力CSVの媒体名表記ゆれを enum 正規値に正規化 -------------------------
@@ -193,6 +254,8 @@ MEDIA_NAME_ALIAS = {
     "airwork": "AirWork",
     "air work": "AirWork",
     "エアワーク": "AirWork",
+    "リクロジ": RECLOGI_MEDIA,
+    "reclogi": RECLOGI_MEDIA,
 }
 
 # ---- 必須ヘッダ (暫定。Phase 0b で実物確認後に確定) -----------------------
@@ -327,8 +390,11 @@ class ProcessResult:
 # ============================================================================
 class HubSpotClient(Protocol):
     def search_listing_hr(self, media_job_id: str) -> Optional[str]: ...
+    def search_listing_reclogi(self, reclogi_job_id: str) -> Optional[str]: ...
     def search_listing_aw(self, media_job_id: str, airwork_login_id: str) -> Optional[str]: ...
     def search_listing_aw_by_id(self, media_job_id: str) -> list[str]: ...
+    def find_prepared_reclogi_listings(self, hr_job_id: str) -> list[str]: ...
+    def update_listing(self, listing_id: str, properties: dict) -> None: ...
     def find_existing_appointment(
         self, media: str, media_job_id: str, phone: str, email: str, apply_date: str = ""
     ) -> Optional[str]: ...
@@ -372,6 +438,7 @@ class DryRunClient:
     ):
         self.listings_hr = listings_hr or {}
         self.listings_aw = listings_aw or {}
+        self.listings_reclogi: dict = {}       # {id_reclogi: listing_id} (テストで差し込む)
         self.existing_appts = existing_appts or {}
         self.search_log: list = []
         self.created_appts: list = []
@@ -382,6 +449,22 @@ class DryRunClient:
     def search_listing_hr(self, media_job_id: str) -> Optional[str]:
         self.search_log.append({"op": "search_listing_hr", "key": {"id_hrhakkaa": media_job_id}})
         return self.listings_hr.get(media_job_id)
+
+    def search_listing_reclogi(self, reclogi_job_id: str) -> Optional[str]:
+        self.search_log.append({"op": "search_listing_reclogi",
+                                "key": {"id_reclogi": reclogi_job_id}})
+        return self.listings_reclogi.get(reclogi_job_id)
+
+    def find_prepared_reclogi_listings(self, hr_job_id: str) -> list[str]:
+        """HR_HR が先に作った「id_reclogi が空のリクロジ求人」 (テストで prepared_reclogi に差し込む)。"""
+        self.search_log.append({"op": "find_prepared_reclogi_listings",
+                                "key": {"reclogi_moto_hr_kyuujin_id": hr_job_id}})
+        return list(getattr(self, "prepared_reclogi", {}).get(hr_job_id, []))
+
+    def update_listing(self, listing_id: str, properties: dict) -> None:
+        if not hasattr(self, "updated_listings"):
+            self.updated_listings = []
+        self.updated_listings.append({"id": listing_id, "properties": dict(properties)})
 
     def search_listing_aw(self, media_job_id: str, airwork_login_id: str) -> Optional[str]:
         # 必ず id_airwork + airwork_account_login_id の両方を使う (v0.2 AW LISTING 複合ユニーク)
@@ -443,6 +526,15 @@ class DryRunClient:
     def get_deal_owner(self, listing_id: str, media: str, login_id: str) -> Optional[str]:
         # ドライランでは注入辞書(deal_owners)から返す (テスト用)。既定None
         return getattr(self, "deal_owners", {}).get(listing_id)
+
+    def get_listing_consultant(self, listing_id: str, media: str = "",
+                               login_id: str = "") -> Optional[str]:
+        # ドライランでは注入辞書(listing_consultants)から返す (テスト用)。既定None
+        return getattr(self, "listing_consultants", {}).get(listing_id)
+
+    def owner_is_active(self, owner_id: str) -> bool:
+        # テストで inactive_owners に入れた owner だけ無効扱い
+        return owner_id not in getattr(self, "inactive_owners", set())
 
     def update_appointment(self, appointment_id: str, properties: dict) -> None:
         # dup時の欠損補完 (記録のみ)
@@ -518,6 +610,44 @@ class RealHubSpotClient:
             return None
         results = r.json().get("results", [])
         return results[0]["id"] if results else None
+
+    def search_listing_reclogi(self, reclogi_job_id: str) -> Optional[str]:
+        """リクロジの求人 (id_reclogi)。2件以上なら決めない (None)。"""
+        body = {
+            "filterGroups": [{"filters": [
+                {"propertyName": "id_reclogi", "operator": "EQ", "value": str(reclogi_job_id)},
+            ]}],
+            "properties": ["hs_object_id"],
+            "limit": 2,
+        }
+        r = self._post("/crm/v3/objects/0-420/search", body)
+        if r.status_code >= 300:
+            return None
+        results = r.json().get("results", [])
+        return results[0]["id"] if len(results) == 1 else None
+
+    def find_prepared_reclogi_listings(self, hr_job_id: str) -> list[str]:
+        """元 HRハッカー求人ID が同じで id_reclogi が空のリクロジ求人 (HR_HR が先に作ったもの)。
+
+        失敗は例外 (「0件」と見て二重に作らないため)。"""
+        body = {
+            "filterGroups": [{"filters": [
+                {"propertyName": "reclogi_moto_hr_kyuujin_id", "operator": "EQ",
+                 "value": str(hr_job_id)},
+                {"propertyName": "id_reclogi", "operator": "NOT_HAS_PROPERTY"},
+            ]}],
+            "properties": ["hs_object_id"],
+            "limit": 100,
+        }
+        r = self._post("/crm/v3/objects/0-420/search", body)
+        r.raise_for_status()
+        return sorted(str(x["id"]) for x in r.json().get("results", []))
+
+    def update_listing(self, listing_id: str, properties: dict) -> None:
+        r = self._requests.patch(f"{self.BASE}/crm/v3/objects/0-420/{listing_id}",
+                                 headers=self.headers, json={"properties": properties},
+                                 timeout=30)
+        r.raise_for_status()
 
     def search_listing_aw(self, media_job_id: str, airwork_login_id: str) -> Optional[str]:
         body = {
@@ -823,7 +953,7 @@ class RealHubSpotClient:
             lp = self._requests.get(
                 f"{self.BASE}/crm/v3/objects/0-420/{listing_id}?properties="
                 "hs_name,shigotonaiyou,zhizhong,qinwude,kinmujikan,"
-                "kinmukeitai,kyuuyokeitai,url_airwork,id_shop_hrhakkaa,"
+                "kinmukeitai,kyuuyokeitai,url_airwork,url_reclogi,id_shop_hrhakkaa,"
                 "kinmuchi_juusho,todoufuken,shikuchouson,"
                 f"{DM.LISTING_OWNER}",
                 headers=self.headers, timeout=20).json().get("properties") or {}
@@ -848,6 +978,9 @@ class RealHubSpotClient:
         # URL: HR=求人IDから個別URL生成 / AW=LISTINGのurl_airwork
         if media == "HRハッカー" and media_job_id:
             props["oubosaki_kyuujin_url"] = HR_JOB_URL_TMPL.format(media_job_id)
+        elif media == RECLOGI_MEDIA:
+            if lp.get("url_reclogi"):
+                props["oubosaki_kyuujin_url"] = lp["url_reclogi"]
         elif lp.get("url_airwork"):
             props["oubosaki_kyuujin_url"] = lp["url_airwork"]
         # Deal経由3 + 1次対応(Deal直読み=sync_ichijitaiouの実行順序に依存しない)
@@ -857,14 +990,18 @@ class RealHubSpotClient:
             ids, deals = grp
             props.update(deal_current_props(ids, deals))
             props.update(anmokuchi_transfer_props(ids, deals))
+            # 担当コンサルタント (文字項目) = 今の契約のコンサル担当の名前。決まらなければ入れない
+            cname = self.get_owner_full_name(consultant_owner_id(ids, deals) or "")
+            if cname:
+                props["dandangkonsarutanto"] = cname
         return props
 
     def _current_deal_group(self, listing_id: str, media: str, login_id: str,
                             lp: Optional[dict] = None) -> Optional[tuple]:
         """求人の「今の契約」を選ぶ取引群 (取引ID一覧, {id: props})。決まらなければ None。
 
-        応募先求人情報と担当者で同じ取引群を使う。同じクライアントの中では
-        求人ごとに 1 回だけ解決する (応募 1 件で 2 回読まない)。
+        応募先求人情報・担当者・コンサル担当で同じ取引群を使う。同じクライアントの中では
+        求人ごとに 1 回だけ解決する (応募 1 件で何度も読まない)。
         """
         cache = self.__dict__.setdefault("_deal_group_cache", {})
         key = (str(listing_id), media or "", login_id or "")
@@ -878,22 +1015,30 @@ class RealHubSpotClient:
                     headers=self.headers, timeout=20).json().get("properties") or {}
             except Exception:  # noqa: BLE001
                 return None    # 読めなかったときは覚えない
+        ids, deals = self._listing_deal_group(lp, listing_id, media, login_id)
+        grp = (ids, deals) if ids else None
+        cache[key] = grp
+        return grp
+
+    def _listing_deal_group(self, lp: dict, listing_id: str, media: str,
+                            login_id: str) -> tuple:
+        """求人の「今の契約」を選ぶ元になる取引群 → (取引ID一覧, {id: props})。
+        決められないときは ([], {})。キャッシュは _current_deal_group が持つ。"""
         # ★求人に持ち主コードが判定済み (resolve_listing_owner・2026-10-05) なら、
         #   そのコードの取引群を使う。店舗IDの共有は関係ない。
         owner = (lp.get(DM.LISTING_OWNER) or "").strip()
         if owner:
             deals = self._deals_by_code(owner)
-            grp = (list(deals), deals) if deals else None
+            return list(deals), deals
         # ★店舗IDを別会社と共有している求人は、どの会社の契約か決まらない。
         #   別会社の取引名・要否・一次対応の条件・担当者を入れるより、空で人に回す。
-        elif self._shop_is_shared(lp.get("id_shop_hrhakkaa")):
-            grp = None
-        else:
-            ids, deals = self._resolve_deal_group(listing_id, media, login_id)
+        if self._shop_is_shared(lp.get("id_shop_hrhakkaa")):
+            return [], {}
+        ids, deals = self._resolve_deal_group(listing_id, media, login_id)
+        if DM.spans_codes(ids, deals):
             # 別会社の取引に同時に紐付いている / 管理用メールを別会社と共有
-            grp = None if (not ids or DM.spans_codes(ids, deals)) else (ids, deals)
-        cache[key] = grp
-        return grp
+            return [], {}
+        return ids, deals
 
     def _active_owners(self) -> Optional[set]:
         """有効なユーザーの ID (owners API が既定で返すもの)。取れなければ None。"""
@@ -938,6 +1083,138 @@ class RealHubSpotClient:
             return None
         active = self._active_owners()
         return ow if active and ow in active else None
+
+    def get_listing_consultant(self, listing_id: str, media: str = "",
+                               login_id: str = "") -> Optional[str]:
+        """求人の「今の契約」(応募へ取引名を写すのと同じ latest_live) のコンサル担当 (owner ID)。
+        決まらない・空・取得失敗は None。"""
+        grp = self._current_deal_group(listing_id, media, login_id)
+        if not grp:
+            return None
+        ids, deals = grp
+        did = DM.latest_live(ids, deals)
+        return (str(deals[did].get("consultant") or "").strip() or None) if did else None
+
+    def _owner_record(self, owner_id: str) -> Optional[dict]:
+        """owners API の1件。同じ owner は1実行1回だけ引く。無効化されたユーザーも引く。取れなければ None。"""
+        cache = self.__dict__.setdefault("_owner_rec", {})
+        oid = str(owner_id or "").strip()
+        if not oid:
+            return None
+        if oid not in cache:
+            cache[oid] = None
+            for archived in ("false", "true"):
+                try:
+                    r = self._requests.get(
+                        f"{self.BASE}/crm/v3/owners/{oid}?idProperty=id&archived={archived}",
+                        headers=self.headers, timeout=20)
+                except Exception:  # noqa: BLE001
+                    break
+                if r.status_code == 200:
+                    cache[oid] = r.json()
+                    break
+                if r.status_code != 404:
+                    break
+        return cache[oid]
+
+    def get_owner_full_name(self, owner_id: str) -> Optional[str]:
+        """owner の「姓名」。取れなければ None。"""
+        rec = self._owner_record(owner_id)
+        return owner_display_name(rec) if rec else None
+
+    def get_owner_last_name(self, owner_id: str) -> Optional[str]:
+        """owner の姓。取れなければ None (取得とキャッシュは _owner_record)。"""
+        rec = self._owner_record(owner_id)
+        return (str(rec.get("lastName") or "").strip() or None) if rec else None
+
+    # ---- リクロジの求人を作って取引に付けるための読み書き (2026-10-20) ----
+    def read_listing(self, listing_id: str, properties: list) -> dict:
+        """求人のプロパティ。取れなければ {}。"""
+        try:
+            r = self._requests.get(
+                f"{self.BASE}/crm/v3/objects/0-420/{listing_id}"
+                f"?properties={','.join(properties)}", headers=self.headers, timeout=20)
+            r.raise_for_status()
+            return r.json().get("properties") or {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def get_listing_deals(self, listing_id: str) -> list:
+        """求人に紐付く取引ID (昇順)。取れなければ []。"""
+        try:
+            a = self._requests.get(
+                f"{self.BASE}/crm/v4/objects/0-420/{listing_id}/associations/0-3",
+                headers=self.headers, timeout=20).json().get("results", [])
+        except Exception:  # noqa: BLE001
+            return []
+        return sorted({str(x.get("toObjectId")) for x in a if x.get("toObjectId")})
+
+    def deals_with_shop(self, shop_id: str) -> dict:
+        """納品管理PLで hrhacker_shop_ids に店舗IDを持つ取引 {id: props}。失敗は例外。"""
+        r = self._requests.post(
+            f"{self.BASE}/crm/v3/objects/0-3/search", headers=self.headers,
+            json={"filterGroups": [{"filters": [
+                {"propertyName": "hrhacker_shop_ids", "operator": "CONTAINS_TOKEN",
+                 "value": str(shop_id).strip()},
+                {"propertyName": "pipeline", "operator": "EQ", "value": DELIVERY_PIPELINE}]}],
+                "properties": DEAL_READ_PROPS, "limit": 100}, timeout=20)
+        r.raise_for_status()
+        return {str(o["id"]): o.get("properties") or {} for o in r.json().get("results", [])}
+
+    def deals_by_code(self, code: str) -> dict:
+        return self._deals_by_code(code)
+
+    def owner_is_active(self, owner_id: str) -> bool:
+        """有効なユーザーか (owners API の archived=false で引けるか)。"""
+        try:
+            r = self._requests.get(
+                f"{self.BASE}/crm/v3/owners/{owner_id}?idProperty=id&archived=false",
+                headers=self.headers, timeout=20)
+            return r.status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+    def create_listing(self, properties: dict) -> str:
+        r = self._post("/crm/v3/objects/0-420", {"properties": properties})
+        r.raise_for_status()
+        return str(r.json()["id"])
+
+    def associate_listing_deals(self, listing_id: str, deal_ids: list) -> int:
+        """求人→取引の default 紐付け。作れた本数を返す (sync_deal_association と同じ作り方)。"""
+        try:
+            from . import sync_deal_association as SDA
+        except ImportError:  # pragma: no cover
+            import sync_deal_association as SDA  # type: ignore
+        ok, _fail = SDA.associate_batch([(str(listing_id), str(d)) for d in deal_ids])
+        return len(ok)
+
+    def remove_appointment_listing(self, appointment_id: str, listing_id: str) -> None:
+        r = self._requests.delete(
+            f"{self.BASE}/crm/v4/objects/0-421/{appointment_id}/associations/0-420/{listing_id}",
+            headers=self.headers, timeout=20)
+        r.raise_for_status()
+
+    def get_appointment_listings(self, appointment_id: str) -> list:
+        """応募者に紐付く求人すべて (昇順)。取れなければ []。"""
+        try:
+            a = self._requests.get(
+                f"{self.BASE}/crm/v4/objects/0-421/{appointment_id}/associations/0-420",
+                headers=self.headers, timeout=20).json().get("results", [])
+        except Exception:  # noqa: BLE001
+            return []
+        return sorted({str(x.get("toObjectId")) for x in a if x.get("toObjectId")})
+
+    def get_appointment_listing(self, appointment_id: str) -> Optional[str]:
+        """応募者に紐付く求人 (先頭1件)。無い・取得失敗は None。"""
+        try:
+            a = self._requests.get(
+                f"{self.BASE}/crm/v4/objects/0-421/{appointment_id}/associations/0-420",
+                headers=self.headers, timeout=20).json().get("results", [])
+        except Exception:  # noqa: BLE001
+            return None
+        ids = sorted(str(x.get("toObjectId")) for x in a if x.get("toObjectId"))
+        return ids[0] if ids else None
+
 
     def copy_listing_note(self, listing_id: str,
                           appointment_id: str) -> Optional[str]:
@@ -1248,6 +1525,11 @@ def strip_ichijitaiou_if_stale(props: dict, apply_date: str,
     return True
 
 
+def _yingmujinglu(media: str) -> str:
+    """応募経路。求人媒体経由は job_board 固定、リクロジ (自社媒体) は RECLOGI_YINGMUJINGLU。"""
+    return RECLOGI_YINGMUJINGLU if media == RECLOGI_MEDIA else "job_board"
+
+
 def build_appointment_properties(
     row: ApplicantRow, *, linked: bool, ichijitaiou: Optional[str] = None,
     owner_id: Optional[str] = None,
@@ -1286,12 +1568,12 @@ def build_appointment_properties(
         "shikuchousonikajuusho": row.addr_rest,
         # 応募経路: 全応募が求人媒体経由のため job_board 固定 (媒体の詳細は
         # oubobaitaimei が保持。2026-07-27 ユーザー確定)
-        "yingmujinglu": "job_board",
+        "yingmujinglu": _yingmujinglu(row.media),
         # 応募開始(デフォルトカード表示用)。00:00 UTC=09:00 JST で日付ズレなし
         "hs_appointment_start": (f"{row.apply_date}T00:00:00Z"
                                  if len(row.apply_date) == 10 else ""),
     }
-    # 担当者 = 紐付いた求人の取引 (今の契約) の担当者。未特定時は未設定
+    # 担当者 = applicant_owner_id の結果 (HR は取引のコンサル担当、AirWork は取引の担当者、他は求人の所有者)。未特定時は未設定
     if owner_id:
         props["hubspot_owner_id"] = owner_id
     # 求人側の一次対応フラグ(必要/不要)を応募者に引き継ぐ。unset/None は入れない。
@@ -1354,6 +1636,10 @@ def _process_applicant(
     if row.media == "HRハッカー":
         if row.media_job_id:
             listing_id = client.search_listing_hr(row.media_job_id)
+    elif row.media == RECLOGI_MEDIA:
+        # リクロジ専用の求人 (id_reclogi)。媒体求人ID = リクロジ求人ID (2026-10-20)
+        if row.media_job_id:
+            listing_id = client.search_listing_reclogi(row.media_job_id)
     elif row.media == "AirWork":
         if row.media_job_id:
             login_id = row.airwork_login_id or default_login_id
@@ -1395,11 +1681,11 @@ def _process_applicant(
             "todoufuken": row.pref, "shikuchouson": row.city,
             "shikuchousonikajuusho": row.addr_rest,
             "ouboshashimei_kana": row.kana,
-            "yingmujinglu": "job_board",
+            "yingmujinglu": _yingmujinglu(row.media),
         }.items() if v}
         if listing_id:
-            own = client.get_deal_owner(listing_id, row.media,
-                                        row.airwork_login_id or default_login_id)
+            own = applicant_owner_id(client, listing_id, row.media,
+                                     row.airwork_login_id or default_login_id)
             if own:
                 cand["hubspot_owner_id"] = own
         fill = {}
@@ -1445,10 +1731,8 @@ def _process_applicant(
 
     # 3. APPOINTMENT 作成 (紐付く求人の一次対応フラグ + 所有者 + 応募先求人情報を引き継ぐ)
     ichijitaiou = client.get_listing_ichijitaiou(listing_id) if listing_id else None
-    # 担当者は取引から都度読む (2026-11-12 ユーザー指示。求人の担当者は使わない)
-    owner_id = (client.get_deal_owner(listing_id, row.media,
-                                      row.airwork_login_id or default_login_id)
-                if listing_id else None)
+    owner_id = applicant_owner_id(client, listing_id, row.media,
+                                  row.airwork_login_id or default_login_id)
     props = build_appointment_properties(
         row, linked=listing_id is not None, ichijitaiou=ichijitaiou,
         owner_id=owner_id)

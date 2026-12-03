@@ -99,6 +99,7 @@ def _report_sheet1_health(ledger, cutoff_iso: str, dry_run: bool) -> None:
                 # 列を決められずに例外で終わる回は最後の保存まで行かないので、ここで残す
                 ledger.save()
 
+from scripts.job_application_sync import reclogi_applicants as reclogi  # noqa: E402
 
 MAX_ATTEMPTS = 3
 # ★2026-10-26 ユーザー指示「求人なしで入るのがだめ (基本的には)」:
@@ -946,6 +947,13 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
             if not hr_cutoff_iso:
                 from datetime import date as _date, timedelta as _td
                 hr_cutoff_iso = (_date.today() - _td(days=14)).isoformat()
+                # ★専用PCへ移した日 (2026-11-19 決定)。PC は Actions の台帳を持たないので、
+                #   この日より前の通知は読まない (Actions で済んだ通知を取り直さない)。
+                #   14日たてば効かなくなる。HR だけの回でしか使わない。
+                since = os.environ.get("JAS_HR_SINCE", "").strip()
+                if (media_filter == "HR" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", since)
+                        and since > hr_cutoff_iso):
+                    hr_cutoff_iso = since
             print(f"[applicant_sync] シート1直読み "
                   f"(cutoff={hr_cutoff_iso}, dry_run={dry_run})", flush=True)
             # media_filter を素通し(BOTH=HR+AW を読む)。AWは後段 aw_groups で処理。
@@ -1158,6 +1166,21 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                             f"{cause} ({atts}回目)", action)])
                 print(f"  {'❌' if atts >= MAX_ATTEMPTS else '⏳'} HR: "
                       f"{res['error']} ({atts}/{MAX_ATTEMPTS}回)", flush=True)
+
+        # ---- リクロジ (reclogi.jp): GAS が書いたタブ「リクロジ応募」を読む (2026-10-20) ----
+        # HR を含む回だけ (Actions の --media HR)。AW 専用PC (--media AW) では走らせない。
+        # 後段 (顧客シート転記・relink) より前に走らせ、この回で入った応募も後段に乗せる。
+        # 本線 (HR/AW) を道連れにしない = 失敗しても握って続行する。黙らせはしない。
+        if media_filter in ("HR", "BOTH"):
+            try:
+                summary["reclogi"] = reclogi.run(
+                    dry_run=dry_run, ledger=ledger, max_attempts=MAX_ATTEMPTS,
+                    notify=lambda m: slack_notify(m, dry_run=dry_run))
+            except Exception as e:  # noqa: BLE001
+                print(f"[applicant_sync] リクロジ応募の取り込み失敗(本線には影響なし): "
+                      f"{type(e).__name__}: {str(e)[:120]}", flush=True)
+                slack_notify(dry_run=dry_run, message=
+                    f"⚠️ リクロジ応募の取り込みが失敗: {type(e).__name__}")
 
         # HR だけの回は AW を触らない。以前はここで return していたため、後ろの
         # 顧客シート転記と relink まで飛ばしていた (2026-10-13)。AW を空にして
@@ -1455,6 +1478,24 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
     return summary
 
 
+def relink_media(media: str) -> tuple:
+    """応募の媒体名 → (求人を引くプロパティ, get_oubosaki_props に渡す媒体名)。
+
+    リクロジメディアの応募は oubokyuujinmemo にリクロジ求人ID を持つので
+    id_reclogi で引く (2026-10-20 ユーザー決定: リクロジは専用の求人)。
+    以前の判定 ("HR"/"ハッカー" を含むか) では AirWork 扱いになり、
+    id_airwork で引いて永久に紐付かなかった。
+    媒体名はそのまま渡す (HRハッカーとして渡すと応募先求人URLが
+    HRハッカーの URL で上書きされる)。
+    """
+    media = media or ""
+    if media == ai.RECLOGI_MEDIA:
+        return "id_reclogi", ai.RECLOGI_MEDIA
+    if "HR" in media or "ハッカー" in media:
+        return "id_hrhakkaa", "HRハッカー"
+    return "id_airwork", "AirWork"
+
+
 def relink(dry_run: bool = False, limit: int = 1000,
            target_job_ids: Optional[list] = None) -> dict:
     """再紐付けスイープ (順序問題の恒久解決).
@@ -1473,8 +1514,8 @@ def relink(dry_run: bool = False, limit: int = 1000,
     H = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     cli = ai.RealHubSpotClient(token)
 
-    # 1) 対象外APPOINTMENTを収集して (appt_id, jid, is_hr) を作る (検索はまだしない)
-    targets = []  # [(appt_id, jid, is_hr)]
+    # 1) 対象外APPOINTMENTを収集して (appt_id, jid, 引くプロパティ, 応募日, 媒体) を作る
+    targets = []  # [(appt_id, jid, prop, apply_date, media)]
     checked = 0
 
     def _collect(o) -> None:
@@ -1487,9 +1528,9 @@ def relink(dry_run: bool = False, limit: int = 1000,
             jid = m.group(1) if m else ""
         if not jid:
             return
-        media = p.get("oubobaitaimei") or ""
-        targets.append((o["id"], jid, ("HR" in media or "ハッカー" in media),
-                        str(p.get("yingmuri") or "")[:10]))
+        prop, media = relink_media(p.get("oubobaitaimei") or "")
+        targets.append((o["id"], jid, prop,
+                        str(p.get("yingmuri") or "")[:10], media))
 
     # yingmuri(応募日) は「古い応募に一次対応を付けない」ガードに使う (2026-08-07)
     _PROPS = ["oubokyuujinmemo", "oubobaitaimei", "bikou_hiaringu", "yingmuri"]
@@ -1568,14 +1609,14 @@ def relink(dry_run: bool = False, limit: int = 1000,
                     o["id"], p.get("ichijitaiounoumu_deforuto"),
                     p.get("hubspot_owner_id"))  # 2件目=曖昧
         return m
-    hr_map = _listing_map([j for _, j, ish, _d in targets if ish], "id_hrhakkaa")
-    aw_map = _listing_map([j for _, j, ish, _d in targets if not ish], "id_airwork")
+    maps = {prop: _listing_map([j for _, j, pr, _d, _m in targets if pr == prop], prop)
+            for prop in sorted({pr for _, _j, pr, _d, _m in targets})}
 
     # 3) 突合できた対象外だけ Association + 対象外解除 + 一次対応引き継ぎ
     relinked = still = ambiguous = 0
     note_copied = 0
-    for appt_id, jid, is_hr, apply_date in targets:
-        hit = (hr_map if is_hr else aw_map).get(jid, "__miss__")
+    for appt_id, jid, prop, apply_date, media in targets:
+        hit = maps[prop].get(jid, "__miss__")
         if hit == "__miss__":
             still += 1
             continue
@@ -1593,13 +1634,14 @@ def relink(dry_run: bool = False, limit: int = 1000,
             #   入った過去分が大量に含まれる。ここを塞がないと、求人を習得した
             #   瞬間に何ヶ月も前の応募が「必要」でBPOの未対応キューへ流れ込む。
             ai.strip_ichijitaiou_if_stale(props, apply_date)
-            # 担当者は取引から都度読む (2026-11-12 ユーザー指示。求人の担当者は使わない)
-            d_owner = cli.get_deal_owner(lid, "HRハッカー" if is_hr else "AirWork", "")
-            if d_owner:
-                props["hubspot_owner_id"] = d_owner
+            # 担当者: 作成時と同じ applicant_owner_id (2026-11-12)。HR は取引のコンサル担当、
+            # AirWork は取引の担当者。他媒体は従来どおり求人から継承
+            own = (ai.applicant_owner_id(cli, lid, media)
+                   if media in (ai.HR_MEDIA, ai.AW_MEDIA) else _l_owner)
+            if own:
+                props["hubspot_owner_id"] = own
             # 応募先求人情報11項目も引き継ぐ (AWのlogin_idは対象外appt側に無いため
             # LISTING直読み+HR関連付けのみ。best-effort)
-            media = "HRハッカー" if is_hr else "AirWork"
             try:
                 props.update(cli.get_oubosaki_props(lid, media, "", jid))
             except Exception:  # noqa: BLE001
@@ -1627,7 +1669,8 @@ PROPAGATE_DAYS = int(os.environ.get("JAS_PROPAGATE_DAYS", "14"))
 PROPAGATE_LIMIT = int(os.environ.get("JAS_PROPAGATE_LIMIT", "300"))
 
 
-def _propagate_props(appt: dict, listings: list, deal_owner: Optional[str] = None) -> dict:
+def _propagate_props(appt: dict, listings: list, deal_owner: Optional[str] = None,
+                     listing_fallback: bool = False) -> dict:
     """応募へ書き込むべき継承項目だけを返す純関数（テスト対象）。
 
     不変条件:
@@ -1643,9 +1686,15 @@ def _propagate_props(appt: dict, listings: list, deal_owner: Optional[str] = Non
             props["ichijitaiounoumu"] = v
             ai.strip_ichijitaiou_if_stale(
                 props, str(appt.get("yingmuri") or "")[:10])
-    # 担当者は求人ではなく取引から (2026-11-12 ユーザー指示)。呼び出し側が取引を読んで渡す
-    if not (appt.get("hubspot_owner_id") or "").strip() and deal_owner:
-        props["hubspot_owner_id"] = deal_owner
+    # 担当者は呼び出し側が取引から読んで渡す (2026-11-12 ユーザー指示)。
+    # listing_fallback=True (HR・他媒体) なら、決まらないとき従来どおり求人の Owner
+    if not (appt.get("hubspot_owner_id") or "").strip():
+        w = deal_owner
+        if not w and listing_fallback:
+            w = next((x.get("hubspot_owner_id") for x in listings
+                      if (x.get("hubspot_owner_id") or "").strip()), None)
+        if w:
+            props["hubspot_owner_id"] = w
     return props
 
 
@@ -1690,7 +1739,8 @@ def propagate_from_listing(dry_run: bool = False, days: int = 0,
                                "operator": "NOT_HAS_PROPERTY"}]},
         {"filters": common + [{"propertyName": "hubspot_owner_id",
                                "operator": "NOT_HAS_PROPERTY"}]}],
-        "properties": ["ichijitaiounoumu", "hubspot_owner_id", "yingmuri"],
+        "properties": ["ichijitaiounoumu", "hubspot_owner_id", "yingmuri",
+                       "oubobaitaimei"],
         "limit": 100}
     targets, after = [], None
     while len(targets) < limit:
@@ -1717,18 +1767,24 @@ def propagate_from_listing(dry_run: bool = False, days: int = 0,
                    "inputs": [{"id": x} for x in lids[i:i + 100]]})
         for res in d.get("results", []):
             lp[str(res["id"])] = res.get("properties", {})
-    # 3) 空いている項目だけ埋める。担当者は紐付く求人の取引 (今の契約) から読む
+    # 3) 空いている項目だけ埋める。担当者は作成時と同じ applicant_owner_id
+    #    (HR は取引のコンサル担当で求人が1件に決まるときだけ、AirWork は取引の担当者)
     cli = ai.RealHubSpotClient(token)
     n_i = n_o = 0
     for o in targets:
         p = o.get("properties") or {}
         my_lids = assoc.get(o["id"]) or []
         L = [lp.get(x, {}) for x in my_lids]
+        media = p.get("oubobaitaimei") or ""
         d_owner = None
         if not (p.get("hubspot_owner_id") or "").strip():
-            d_owner = next((w for w in (cli.get_deal_owner(x, "", "") for x in my_lids)
-                            if w), None)
-        props = _propagate_props(p, L, d_owner)
+            if media == ai.AW_MEDIA:
+                d_owner = next((w for w in (cli.get_deal_owner(x, media, "") for x in my_lids)
+                                if w), None)
+            elif media == ai.HR_MEDIA and len(my_lids) == 1:
+                d_owner = ai.applicant_owner_id(cli, my_lids[0], media)
+        props = _propagate_props(p, L, d_owner,
+                                 listing_fallback=(media != ai.AW_MEDIA))
         if not props:
             continue
         if "ichijitaiounoumu" in props:

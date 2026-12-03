@@ -19,18 +19,14 @@ on:
     # 求人を先回りさせて追い越しの窓を狭める (2026-08-07 ユーザー指示)。
     # ※ GitHubのcronは名目より遅れて着弾する(実測で数時間ずれる日がある)。
     #    完全には防げないので、応募側でも毎回 relink して取りこぼしを拾う。
-    - cron: "0 16 * * *"    # JST 01:00  HR差分
-    - cron: "0 3 * * *"     # JST 12:00  HR差分
-    - cron: "0 11 * * *"    # JST 20:00  HR差分
-    # AW-collect は生成待ちがあるので各回の20分後に置く
-    - cron: "20 16 * * *"   # JST 01:20  AW-collect
-    - cron: "20 3 * * *"    # JST 12:20  AW-collect
-    - cron: "20 11 * * *"   # JST 20:20  AW-collect
-    # AW応募起点ブートストラップ(導入期): 応募が来た社の求人を最新から遡って習得。
-    # 求人が揃ったら停止してよい。毎時00分(高負荷)を避けてオフピーク分に置く。
-    - cron: "23 1 * * *"    # JST 10:23
-    - cron: "23 5 * * *"    # JST 14:23
-    - cron: "23 9 * * *"    # JST 18:23
+    # ★HR の求人の取り込み (JST 1/12/20 時) は 2026-11-19 に専用PCへ移した
+    #   (scripts/job_application_sync/pc_runner.py listings、タスクスケジューラ)。
+    #   GitHub の cron は着く時刻とかかる時間がばらつくため。Actions を予備に残すと
+    #   PC と同時に動いて二重に作りうるので、cron 3 本を外し、手動の phase=hr も動かさない。
+    #   戻すときは Variables の HR_ON_ACTIONS=1 で phase=hr の dispatch (GAS の dispatchJobDailyHR) が動く。
+    # ★AirWork の定期実行 (AW-collect 01:20/12:20/20:20、応募起点 10:23/14:23/18:23) は
+    #   2026-10-16 に止めた。媒体側の対策で GitHub のサーバーからはログインできず、
+    #   取得はローカルPCへ切り離したため。手動の phase 指定 (aw-*) は残している。
     # 取引まわりの健全性 (deal_hygiene job)。求人取込(JST 1時)の後に回す。
     - cron: "40 16 * * *"   # JST 01:40
   workflow_dispatch:
@@ -63,10 +59,18 @@ jobs:
     # 取引まわり専用の cron / 手動フェーズではこの job を動かさない。
     # GitHub は cron ごとに全 job を評価するため、除外しないと
     # PHASE決定の `*)` フォールバックで hr が誤爆する。
+    # ★phase=hr (GAS の dispatchJobDailyHR を含む) は専用PCへ移したので動かさない (2026-11-19)。
+    # ★AirWork の段 (aw-create / aw-create-apps / aw-collect) は Actions では動かさない
+    #   (2026-11-20 ユーザー了承)。GitHub のサーバーからは AirWork にログインできず
+    #   (2026-10-16 に定期実行は止めた)、GAS の dispatchAwCreate / dispatchAwCollect から
+    #   毎晩起動されては全社ログイン失敗のまま「成功」と表示されていた。AirWork は専用PCで動いている。
+    #   戻すときはリポの Variables に AW_ON_ACTIONS=1 を入れる。
     if: >-
       github.event.schedule != '40 16 * * *' &&
-      inputs.phase != 'deal-hygiene'
-    runs-on: ubuntu-latest
+      inputs.phase != 'deal-hygiene' &&
+      (inputs.phase != 'hr' || vars.HR_ON_ACTIONS == '1') &&
+      (!startsWith(inputs.phase, 'aw-') || vars.AW_ON_ACTIONS == '1')
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
       group: job-daily
@@ -123,8 +127,6 @@ jobs:
               # 求人取込(日3回) JST 1/12/20時
               "0 16 * * *"|"0 3 * * *"|"0 11 * * *")        PHASE="hr" ;;
               # AW回収は各回の20分後
-              "20 16 * * *"|"20 3 * * *"|"20 11 * * *")     PHASE="aw-collect" ;;
-              "23 1 * * *"|"23 5 * * *"|"23 9 * * *")       PHASE="aw-create-apps" ;;
               # ★ここに来たら cron を足して case を更新し忘れている。
               #   黙って hr にすると重いジョブが想定外の時刻に走るので落とす。
               *) echo "::error::未知のschedule '$SCHEDULE' — caseの更新漏れ"; exit 1 ;;
@@ -152,7 +154,12 @@ jobs:
           LIMC=$([ -n "$LIMIT" ] && echo "--limit $LIMIT" || echo "--limit 15")
           case "$PHASE" in
             hr)
-              python scripts/job_application_sync/hr_watcher.py $FLAG --skip-aw
+              python scripts/job_application_sync/hr_watcher.py $FLAG --skip-aw --slack \
+                --status-file scratchpad/hr_watch_status.json
+              if python -c 'import json,sys; sys.exit(0 if json.load(open("scratchpad/hr_watch_status.json")).get("skip_reason") == "incomplete_csv" else 1)'; then
+                echo "[hr] CSV欠け: 後続の店舗ID補完・持ち主判定も停止 (正常終了)"
+                exit 0
+              fi
               # ★取引側の店舗ID(hrhacker_shop_ids)をその日のCSVで補完する。
               #   ここに置く理由: hr_watcher が scratchpad/csv_fetched/hr へ
               #   落とした**最新CSVが同じジョブ内にある**ため受け渡しが要らない。
@@ -294,7 +301,7 @@ jobs:
           else
             FLAG="--dry-run"; SLACKFLAG=""   # 試し実行でSlackを撃たない
           fi
-          RC_CODE=0; RC_ROLLUP=0; RC_INHERIT=0; RC_RPO=0; RC_ASSOC=0; RC_RELINK=0; RC_ICHIJI=0; RC_ANMOKU=0; RC_MEMO=0; RC_APPT=0; RC_DRIFT=0; RC_HEALTH=0
+          RC_CODE=0; RC_ROLLUP=0; RC_INHERIT=0; RC_RPO=0; RC_ASSOC=0; RC_RELINK=0; RC_ICHIJI=0; RC_ANMOKU=0; RC_MEMO=0; RC_APPT=0; RC_OWNER=0; RC_DRIFT=0; RC_HEALTH=0
           # 実行順序は依存関係で決まる:
           #   取引へ紐付け → 最新取引へ付け替え → 一次対応の転記
           #   → メモの転記 → 検知
@@ -319,6 +326,10 @@ jobs:
           #   (親の条件が後で変わっても上書きしない)。要否は空の応募だけ補う。
           #   紐付け・付け替え・要否の後に置く (正しい取引群が揃ってから)。
           python scripts/job_application_sync/backfill_appointment_anmokuchi.py $FLAG || RC_ANMOKU=$?
+          # ★HR応募の担当者を取引の「コンサル担当」に毎晩合わせる (2026-11-12 ユーザー指示)。
+          #   担当の変更は取引で行うため、作成時の値のままだと今の担当とずれる。
+          #   紐付け・付け替えの後に置く (正しい取引群が揃ってから)。直近90日の応募が対象。
+          python scripts/job_application_sync/sync_appointment_owner.py $FLAG || RC_OWNER=$?
           # 取引の暗黙知メモを配下の求人へ転記する。
           # メモの正は取引に置いてある(求人は出し直しで作り替えられるため)。
           # ここが無いと、取引でメモを直しても現場が見る求人には届かない。
@@ -351,7 +362,7 @@ jobs:
           # health_check.py は「チェック自体が失敗したら1を返す」設計なので
           # `|| true` で捨てない (監視の無音故障を作らないため)。
           python scripts/job_application_sync/health_check.py $SLACKFLAG || RC_HEALTH=$?
-          echo "[deal_hygiene] rc: code=$RC_CODE rollup=$RC_ROLLUP inherit=$RC_INHERIT rpo=$RC_RPO assoc=$RC_ASSOC relink=$RC_RELINK ichijitaiou=$RC_ICHIJI anmokuchi=$RC_ANMOKU memo=$RC_MEMO appt=$RC_APPT drift=$RC_DRIFT health=$RC_HEALTH"
+          echo "[deal_hygiene] rc: code=$RC_CODE rollup=$RC_ROLLUP inherit=$RC_INHERIT rpo=$RC_RPO assoc=$RC_ASSOC relink=$RC_RELINK ichijitaiou=$RC_ICHIJI anmokuchi=$RC_ANMOKU memo=$RC_MEMO appt=$RC_APPT owner=$RC_OWNER drift=$RC_DRIFT health=$RC_HEALTH"
           # 検知系(drift/health)も失敗判定に入れる。**監視が死んでいるのに緑**が
           # いちばん危険 (見本テックの誤転記55件はdriftでしか気づけない)。
           NG=""
@@ -364,6 +375,7 @@ jobs:
           [ $RC_ANMOKU -ne 0 ] && NG="$NG 応募への一次対応8項目の転記"
           [ $RC_MEMO   -ne 0 ] && NG="$NG 暗黙知メモの転記"
           [ $RC_APPT   -ne 0 ] && NG="$NG 応募メモの穴埋め"
+          [ $RC_OWNER  -ne 0 ] && NG="$NG 応募の担当者をコンサル担当に合わせる"
           [ $RC_DRIFT  -ne 0 ] && NG="$NG 顧客シートURL乖離の検知"
           [ $RC_HEALTH -ne 0 ] && NG="$NG 健全性チェック"
           if [ -n "$NG" ]; then

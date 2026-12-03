@@ -37,6 +37,7 @@ import argparse
 import asyncio
 import os
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -157,11 +158,19 @@ async def fetch_hr_csv(
             # 2. onboarding 除去
             await _dismiss_onboarding(page)
 
-            # 3. CSV出力指示
-            kick_iso = await _kick_csv_export(page, is_valid=is_valid)
+            # Capture existing exports, including unfinished ones, before requesting
+            # a new export. Otherwise the first old completed row can win the poll.
+            await page.goto(EXPORT_LIST_URL, wait_until="domcontentloaded")
+            previous_exports = await _read_export_rows(page)
+
+            # 3. CSV出力指示 (履歴に載るまで、載らなければ指示し直す)
+            kick_iso = await _kick_until_listed(page, is_valid=is_valid,
+                                                previous_exports=previous_exports)
 
             # 4. 完了ポーリング → DL URL 特定
-            dl_url = await _poll_export_list(page, kick_iso=kick_iso, timeout_min=timeout_min)
+            dl_url = await _poll_export_list(
+                page, kick_iso=kick_iso, timeout_min=timeout_min,
+                previous_exports=previous_exports)
 
             # 5. DL 保存
             out_path = await _download_csv(page, dl_url, output_dir, is_valid)
@@ -471,10 +480,94 @@ async def _kick_csv_export(page, is_valid: str) -> str:
 # ----------------------------------------------------------------------------
 # Step 4: 完了ポーリング
 # ----------------------------------------------------------------------------
-async def _poll_export_list(page, kick_iso: str, timeout_min: int) -> str:
+async def _read_export_rows(page) -> list[dict]:
+    return await page.evaluate(
+        """() => {
+            return Array.from(document.querySelectorAll('table tbody tr')).map(tr => {
+                const cells = Array.from(tr.querySelectorAll('td')).map(td => td.textContent.trim());
+                const dlA = tr.querySelector('a[href*="download-csv"]');
+                return {
+                    kishin: cells[0] || '',
+                    shuryou: cells[2] || '',
+                    info: cells[3] || '',
+                    dl: dlA ? dlA.href : null,
+                };
+            });
+        }"""
+    )
+
+
+def has_new_export(rows: list[dict], previous_exports: list[dict]) -> bool:
+    """出力指示前の履歴に無い行があるか (作成中・完了は問わない)。
+
+    作成日時は分までしか出ないので、同じ分に前の行があっても数が増えていれば新しい行とみなす。
+    """
+    before = Counter(r.get("kishin") for r in previous_exports if r.get("kishin"))
+    now = Counter(r.get("kishin") for r in rows if r.get("kishin"))
+    return any(c > before.get(k, 0) for k, c in now.items())
+
+
+async def _kick_until_listed(page, is_valid: str, previous_exports: list[dict],
+                             attempts: Optional[int] = None,
+                             confirm_sec: Optional[int] = None) -> str:
+    """CSV出力を指示し、履歴に新しい行が載るのを確かめる。載らなければ指示し直す。
+
+    ★2026-11-20 (専用PCの試しで実測): 出力指示が HRハッカーに受け付けられず、
+      履歴に行が増えないまま 30 分の上限まで待って失敗した (13:55 の回)。同じ PC で
+      指示し直すと「CSVのダウンロード申請を受け付けました」と出て、すぐ履歴に載った。
+      Actions では生成は 3〜4 分で終わる。指示の直後に履歴を見て、confirm_sec
+      (env HR_CSV_KICK_CONFIRM_SEC、既定 90 秒) 以内に新しい行が無ければ、
+      attempts 回 (env HR_CSV_KICK_ATTEMPTS、既定 3) まで指示し直す。
+      受け付けが遅れて 2 つ作られても、完了待ちはどちらか新しい完了行を使うので害は無い。
+    """
+    if attempts is None:
+        attempts = max(1, int(os.environ.get("HR_CSV_KICK_ATTEMPTS", "3")))
+    if confirm_sec is None:
+        confirm_sec = max(15, int(os.environ.get("HR_CSV_KICK_CONFIRM_SEC", "90")))
+    for n in range(1, attempts + 1):
+        kick_iso = await _kick_csv_export(page, is_valid=is_valid)
+        waited = 0
+        while True:
+            await asyncio.sleep(15)
+            waited += 15
+            try:
+                await page.goto(EXPORT_LIST_URL, wait_until="domcontentloaded",
+                                timeout=30_000)
+            except Exception:  # noqa: BLE001 — 指示直後の遷移と重なったら次の確認で読む
+                pass
+            await _dismiss_onboarding(page)
+            rows = await _read_export_rows(page)
+            if has_new_export(rows, previous_exports):
+                if n > 1:
+                    print(f"[hr_csv] {n} 回目の出力指示で履歴に載りました", flush=True)
+                return kick_iso
+            if waited >= confirm_sec:
+                break
+        print(f"[hr_csv] 出力指示から {waited} 秒たっても履歴に新しい行が無い "
+              f"({n}/{attempts} 回目)" + (" → 指示し直す" if n < attempts else ""),
+              flush=True)
+    raise RuntimeError(
+        f"CSV 出力の指示が HRハッカーに受け付けられませんでした ({attempts} 回指示し、"
+        f"各 {confirm_sec} 秒以内に履歴へ載らなかった。url={EXPORT_LIST_URL})")
+
+
+def is_new_completed_export(row: dict, previous_exports: list[dict]) -> bool:
+    """Only accept a newly appearing export, never an old or previously pending one.
+
+    The history's first cell is its creation timestamp. Ambiguous/missing identity
+    fails closed rather than downloading a potentially unrelated CSV.
+    """
+    return bool(row.get("kishin") and row.get("dl") and row.get("shuryou")
+                and row["kishin"] not in {r.get("kishin") for r in previous_exports}
+                and row["dl"] not in {r.get("dl") for r in previous_exports})
+
+
+async def _poll_export_list(page, kick_iso: str, timeout_min: int,
+                            previous_exports: list[dict]) -> str:
     """CSV履歴ページを 15秒ごとにリロードし、完了行の DL URL を取得.
 
     完了行の定義:
+        - 出力指示前の履歴に無い作成日時・DLリンクである
         - cells[2] (処理終了日時) が空でない
         - a[href*=download-csv] が存在
 
@@ -514,24 +607,11 @@ async def _poll_export_list(page, kick_iso: str, timeout_min: int) -> str:
         except Exception:
             pass
         await _dismiss_onboarding(page)
-        rows = await page.evaluate(
-            """() => {
-                return Array.from(document.querySelectorAll('table tbody tr')).map(tr => {
-                    const cells = Array.from(tr.querySelectorAll('td')).map(td => td.textContent.trim());
-                    const dlA = tr.querySelector('a[href*="download-csv"]');
-                    return {
-                        kishin: cells[0] || '',
-                        shuryou: cells[2] || '',
-                        info: cells[3] || '',
-                        dl: dlA ? dlA.href : null,
-                    };
-                });
-            }"""
-        )
+        rows = await _read_export_rows(page)
         for r in rows:
-            if r.get("dl") and r.get("shuryou"):
+            if is_new_completed_export(r, previous_exports):
                 elapsed = int(time.time() - start) + kick_wait
-                print(f"[hr_csv] CSV生成完了を検出 (待ち{elapsed}s)", flush=True)
+                print(f"[hr_csv] 今回のCSV生成完了を検出 (待ち{elapsed}s)", flush=True)
                 return r["dl"]
         waited = int(time.time() - start) + kick_wait
         print(f"[hr_csv] 生成中... 経過{waited}s / 上限{timeout_min * 60}s",
@@ -560,7 +640,11 @@ async def _download_csv(page, dl_url: str, output_dir: Path, is_valid: str) -> P
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     label = is_valid or "all"
     out_path = output_dir / f"hr_offers_{label}_{ts}.csv"
-    await dl.save_as(str(out_path))
+    await dl.save_as(str(out_path))  # Playwright waits for the download to finish.
+    if await dl.failure():
+        out_path.unlink(missing_ok=True)
+        raise RuntimeError("HRH CSV download failed")
+    print(f"[hr_csv] ダウンロード完了: bytes={out_path.stat().st_size}", flush=True)
     return out_path
 
 
