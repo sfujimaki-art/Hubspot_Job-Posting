@@ -220,6 +220,28 @@ async def _click_text(page, text: str, *, exact: bool = True) -> bool:
     return False
 
 
+# 集計単位のラジオ (2026-10-16 実画面で確認: name=advertisingAnalysisFileType、
+#   値 01=配信日 / 02=有料広告 / 03=求人)。どのラジオも読み上げ名は共通の「出力ファイル種類」で、
+#   「求人」の文字で探すと画面上部の「求人」タブを押してしまい、求人一覧へ移動していた。
+UNIT_RADIO_NAME = "advertisingAnalysisFileType"
+UNIT_RADIO_JOB = "03"
+
+
+async def _check_unit_job(page) -> bool:
+    """集計単位「求人」を選ぶ。選べて、分析の画面のままのときだけ True。"""
+    sel = f'input[name="{UNIT_RADIO_NAME}"][value="{UNIT_RADIO_JOB}"]'
+    try:
+        radio = page.locator(sel).first
+        if not await radio.count():
+            return False
+        label = page.locator(f"label:has({sel})").first
+        await (label if await label.count() else radio).click()
+        await asyncio.sleep(0.2)
+        return bool(await radio.is_checked()) and "/advertising/analysis" in page.url
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _find_period_input(page):
     for sel in PERIOD_INPUT_CANDIDATES:
         try:
@@ -344,14 +366,31 @@ async def _body_text(page) -> str:
 async def _pick_download_link(page) -> bool:
     """「ダウンロード」リンクを 1 つ押す。複数あれば集計単位=求人の行を優先。
 
-    ★未検証: 行の構造は推定。リンクが 1 つだけならそれを押す。
+    行の data-la-file-type=03 (求人) を見る (2026-10-27 実画面で確認)。属性が無い古い画面だけ、
+    リンクが 1 つならそれを押す。
     """
     return bool(await page.evaluate(
         """() => {
             const links = Array.from(document.querySelectorAll('a, button'))
                 .filter(e => (e.textContent || '').trim() === 'ダウンロード');
             if (!links.length) return false;
-            let pick = links.length === 1 ? links[0] : null;
+            // ★2026-10-27: 作成データの行は data-la-file-type (01=配信日 / 02=有料広告 / 03=求人) を持つ。
+            //   以前の「親をたどって行の文字を見る」は、リンクのすぐ外の div で止まり「ダウンロード」しか
+            //   読めず、人が配信日・有料広告の単位でも作っていた社 (3 行並ぶ) で毎回押せなかった。
+            let pick = links.find(l => {
+                const row = l.closest('[data-la-file-type]');
+                return row && row.getAttribute('data-la-file-type') === '03';
+            }) || null;
+            if (!pick) {
+                pick = links.find(l => {
+                    const row = l.closest('[data-la-file-type]');
+                    const t = row ? (row.textContent || '') : '';
+                    return t.includes('求人単位') || t.includes('Job_');
+                }) || null;
+            }
+            // 行に種類が付いている画面で求人単位が無ければ、別の単位のファイルは押さない
+            if (!pick && links.some(l => l.closest('[data-la-file-type]'))) return false;
+            if (!pick && links.length === 1) pick = links[0];
             if (!pick) {
                 for (const l of links) {
                     let row = l;
@@ -371,10 +410,27 @@ async def _pick_download_link(page) -> bool:
         }"""))
 
 
+async def _job_unit_ready(page) -> bool:
+    """求人単位 (03) の完成した行があれば True。行に種類が無い古い画面も True (従来どおり押してみる)。"""
+    return bool(await page.evaluate(
+        """() => {
+            const rows = Array.from(document.querySelectorAll('[data-la-file-type]'));
+            if (!rows.length) return true;
+            return rows.some(r => r.getAttribute('data-la-file-type') === '03'
+                                  && r.getAttribute('data-la-file-status') === '01');
+        }"""))
+
+
 async def _download_ready(page, out_dir: Path, login_id: str):
     """完成済みファイルを保存。返り値 (保存パス, 期間開始)。"""
     async with page.expect_download(timeout=60_000) as info:
         if not await _pick_download_link(page):
+            # ★2026-10-27: 人が別の単位 (配信日・有料広告) で作ったファイルだけが並び、
+            #   求人単位はまだ作成中・未作成のときは、失敗ではなく完成待ちとして扱う。
+            if not await _job_unit_ready(page):
+                raise AWNotReadyError("求人単位のファイルがまだ無い (別の単位のファイルのみ)")
+            # 1 社 (岡安***) で 04:28 から毎回この失敗だった。画面が分からないので残す
+            await _dump_debug(page, out_dir, "billing_download_pick")
             raise RuntimeError("ダウンロードリンクの押下に失敗")
     dl = await info.value
     period = parse_zip_period(dl.suggested_filename)
@@ -405,7 +461,7 @@ async def _create_week(page, out_dir: Path, login_id: str, start: date) -> None:
         raise RuntimeError(f"「{RADIO_KIND_PAID}」を選べない")
     await asyncio.sleep(0.3)
     await _set_period(page, start, week_end(start))
-    if not await _click_text(page, RADIO_UNIT_JOB):
+    if not await _check_unit_job(page):
         await _dump_debug(page, out_dir, "billing_unit_missing")
         raise RuntimeError(f"集計単位「{RADIO_UNIT_JOB}」を選べない")
     await asyncio.sleep(0.2)
@@ -435,7 +491,7 @@ async def _collect_week(page, out_dir: Path, login_id: str, start: date,
             await _click_button_by_text(page, BTN_REFRESH)
         first = False
         await asyncio.sleep(1.5)
-        if await _button_visible(page, BTN_DOWNLOAD):
+        if await _button_visible(page, BTN_DOWNLOAD) and await _job_unit_ready(page):
             path, got = await _download_ready(page, out_dir, login_id)
             if got == start:
                 return path

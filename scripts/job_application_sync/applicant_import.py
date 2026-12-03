@@ -56,6 +56,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field, asdict, replace
@@ -64,6 +65,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Protocol
 
 from scripts.job_application_sync import hr_applicant_fields as hrf
+from scripts.job_application_sync.http_session import http as _http
 from scripts.job_application_sync import map_address as _map_address
 
 
@@ -140,6 +142,7 @@ def consultant_owner_id(deal_ids: list, deals: dict) -> Optional[str]:
 
 
 HR_MEDIA = "HRハッカー"
+AW_MEDIA = "AirWork"
 
 
 def applicant_owner_id(client, listing_id: Optional[str], media: str,
@@ -150,6 +153,8 @@ def applicant_owner_id(client, listing_id: Optional[str], media: str,
       **コンサル担当** (consultant) を直接入れる。担当の変更は取引で行っており、
       求人の Owner は夜間に取引担当者へ合わせるだけなので今の担当ではないため。
       コンサル担当が決まらない・無効なユーザーなら、従来どおり求人の Owner。
+    AirWork (2026-11-12 ユーザー指示、専用PCの版): 求人 → 取引群の「今の契約」の
+      **取引の担当者** (hubspot_owner_id)。決まらなければ未設定 (求人の Owner は使わない)。
     その他の媒体: 従来どおり求人の Owner。
     """
     if not listing_id:
@@ -160,6 +165,10 @@ def applicant_owner_id(client, listing_id: Optional[str], media: str,
         active = getattr(client, "owner_is_active", None)
         if cid and (active is None or active(cid)):
             return cid
+    elif media == AW_MEDIA:
+        get_d = getattr(client, "get_deal_owner", None)
+        if get_d:
+            return get_d(listing_id, media, login_id)
     return client.get_listing_owner(listing_id)
 
 
@@ -196,11 +205,23 @@ def anmokuchi_transfer_props(deal_ids: list, deals: dict,
 
 # AW login_id → 管理用メールアドレス の遅延キャッシュ (Deal解決用)
 _AW_LOGIN_MAIL_CACHE: dict = {}
+_AW_LOGIN_MAIL_LOCK = threading.Lock()
 
 
 def _aw_login_to_mail(login_id: str) -> str:
-    """AW login_id → 管理用メールアドレス。account_loaderを1回だけ読んでキャッシュ。"""
-    if not _AW_LOGIN_MAIL_CACHE:
+    """AW login_id → 管理用メールアドレス。account_loaderを1回だけ読んでキャッシュ。
+
+    ★社を並列で処理する (2026-10-13)。読み込み途中の辞書を別スレッドが
+      「読み込み済み」と見て空文字を返さないよう、鍵の中で読む。
+    """
+    with _AW_LOGIN_MAIL_LOCK:
+        if "__loaded__" not in _AW_LOGIN_MAIL_CACHE:
+            _load_aw_login_mail()
+    return _AW_LOGIN_MAIL_CACHE.get(login_id, "")
+
+
+def _load_aw_login_mail() -> None:
+    if True:
         try:
             from scripts.job_application_sync.fetchers import account_loader as _al
             for a in _al.iter_aw_accounts(active_only=False):
@@ -211,7 +232,6 @@ def _aw_login_to_mail(login_id: str) -> str:
             _AW_LOGIN_MAIL_CACHE.setdefault("__loaded__", "1")
         except Exception:  # noqa: BLE001
             _AW_LOGIN_MAIL_CACHE.setdefault("__loaded__", "1")
-    return _AW_LOGIN_MAIL_CACHE.get(login_id, "")
 
 # ---- oubobaitaimei enum 値 (Phase 0 実測 12択 + リクロジメディア) -------------
 # 自社求人サイト reclogi.jp。求人はリクロジ専用の LISTING (id_reclogi) で引く
@@ -349,7 +369,7 @@ class ApplicantRow:
 
 @dataclass
 class ProcessResult:
-    status: str                # 'linked' / 'unlinked' / 'skip_duplicate' / 'error'
+    status: str                # 'linked' / 'unlinked' / 'held' / 'skip_duplicate' / 'error'
     applicant_key: str
     media: str
     media_job_id: str
@@ -382,6 +402,9 @@ class HubSpotClient(Protocol):
     def associate_appointment_to_listing(self, appointment_id: str, listing_id: str) -> None: ...
     def get_listing_ichijitaiou(self, listing_id: str) -> Optional[str]: ...
     def get_listing_owner(self, listing_id: str) -> Optional[str]: ...
+    # 応募の担当者 = 求人に紐付く取引 (今の契約) の担当者。2026-11-12 ユーザー指示:
+    #   求人レコードの担当者ではなく、取引レコードをその都度読む
+    def get_deal_owner(self, listing_id: str, media: str, login_id: str) -> Optional[str]: ...
     def update_appointment(self, appointment_id: str, properties: dict) -> None: ...
     def get_appointment_props(self, appointment_id: str,
                               properties: list) -> dict: ...
@@ -500,6 +523,10 @@ class DryRunClient:
         # ドライランでは注入辞書(listing_owners)から返す (テスト用)。既定None
         return getattr(self, "listing_owners", {}).get(listing_id)
 
+    def get_deal_owner(self, listing_id: str, media: str, login_id: str) -> Optional[str]:
+        # ドライランでは注入辞書(deal_owners)から返す (テスト用)。既定None
+        return getattr(self, "deal_owners", {}).get(listing_id)
+
     def get_listing_consultant(self, listing_id: str, media: str = "",
                                login_id: str = "") -> Optional[str]:
         # ドライランでは注入辞書(listing_consultants)から返す (テスト用)。既定None
@@ -552,8 +579,10 @@ class RealHubSpotClient:
 
     def __init__(self, token: str):
         # 遅延 import (テスト時に requests/dotenv 不要)
-        import requests  # noqa
-        self._requests = requests
+        # ★接続を使い回す (2026-10-13)。モジュールの requests.post 等は毎回
+        #   新しい TCP+TLS 接続を張り、CA 束を読み直す (専用PCの実測で 1 回 約1.1秒、
+        #   使い回すと 0.46 秒)。http_session はスレッドごとの Session を使う。
+        self._requests = _http
         self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
     def _post(self, path: str, body: dict) -> Any:
@@ -716,7 +745,9 @@ class RealHubSpotClient:
         }
         r = self._post("/crm/v3/objects/0-421/search", body)
         if r.status_code >= 300:
-            return None
+            # ★検索に失敗したのに「重複なし」と見て作ると二重登録になる
+            #   (429 を 3 回受けた場合など)。行のエラーにして次の回でやり直す。
+            raise RuntimeError(f"重複の検索に失敗 (HTTP {r.status_code})")
         results = r.json().get("results", [])
         return results[0]["id"] if results else None
 
@@ -772,7 +803,11 @@ class RealHubSpotClient:
 
     def get_appointment_props(self, appointment_id: str,
                               properties: list) -> dict:
-        """既存APPOINTMENTの現在値取得 (dup補完の既存値保護判定用)。失敗は{}。"""
+        """既存APPOINTMENTの現在値取得 (dup補完の既存値保護判定用)。失敗は None。
+
+        ★以前は失敗時に {} を返し、呼び出し側が全項目を「空」と見て補完の
+          PATCH で既存の値を上書きしていた (既存値の保護が 429 で破れる)。
+        """
         try:
             url = (f"{self.BASE}/crm/v3/objects/0-421/{appointment_id}"
                    f"?properties={','.join(properties)}")
@@ -780,7 +815,7 @@ class RealHubSpotClient:
             r.raise_for_status()
             return r.json().get("properties") or {}
         except Exception:  # noqa: BLE001
-            return {}
+            return None
 
     def get_appointment_props_strict(self, appointment_id: str,
                                      properties: list) -> dict:
@@ -950,19 +985,45 @@ class RealHubSpotClient:
             props["oubosaki_kyuujin_url"] = lp["url_airwork"]
         # Deal経由3 + 1次対応(Deal直読み=sync_ichijitaiouの実行順序に依存しない)
         # + 一次対応8項目(暗黙知)。取引群は1回だけ解決して両方に使う。
-        ids, deals = self._listing_deal_group(lp, listing_id, media, login_id)
-        props.update(deal_current_props(ids, deals))
-        props.update(anmokuchi_transfer_props(ids, deals))
-        # 担当コンサルタント (文字項目) = 今の契約のコンサル担当の名前。決まらなければ入れない
-        cname = self.get_owner_full_name(consultant_owner_id(ids, deals) or "")
-        if cname:
-            props["dandangkonsarutanto"] = cname
+        grp = self._current_deal_group(listing_id, media, login_id, lp)
+        if grp:
+            ids, deals = grp
+            props.update(deal_current_props(ids, deals))
+            props.update(anmokuchi_transfer_props(ids, deals))
+            # 担当コンサルタント (文字項目) = 今の契約のコンサル担当の名前。決まらなければ入れない
+            cname = self.get_owner_full_name(consultant_owner_id(ids, deals) or "")
+            if cname:
+                props["dandangkonsarutanto"] = cname
         return props
+
+    def _current_deal_group(self, listing_id: str, media: str, login_id: str,
+                            lp: Optional[dict] = None) -> Optional[tuple]:
+        """求人の「今の契約」を選ぶ取引群 (取引ID一覧, {id: props})。決まらなければ None。
+
+        応募先求人情報・担当者・コンサル担当で同じ取引群を使う。同じクライアントの中では
+        求人ごとに 1 回だけ解決する (応募 1 件で何度も読まない)。
+        """
+        cache = self.__dict__.setdefault("_deal_group_cache", {})
+        key = (str(listing_id), media or "", login_id or "")
+        if key in cache:
+            return cache[key]
+        if lp is None:
+            try:
+                lp = self._requests.get(
+                    f"{self.BASE}/crm/v3/objects/0-420/{listing_id}?properties="
+                    f"id_shop_hrhakkaa,{DM.LISTING_OWNER}",
+                    headers=self.headers, timeout=20).json().get("properties") or {}
+            except Exception:  # noqa: BLE001
+                return None    # 読めなかったときは覚えない
+        ids, deals = self._listing_deal_group(lp, listing_id, media, login_id)
+        grp = (ids, deals) if ids else None
+        cache[key] = grp
+        return grp
 
     def _listing_deal_group(self, lp: dict, listing_id: str, media: str,
                             login_id: str) -> tuple:
         """求人の「今の契約」を選ぶ元になる取引群 → (取引ID一覧, {id: props})。
-        決められないときは ([], {})。応募へ取引名を写すときとシート1の担当CSで共用。"""
+        決められないときは ([], {})。キャッシュは _current_deal_group が持つ。"""
         # ★求人に持ち主コードが判定済み (resolve_listing_owner・2026-10-05) なら、
         #   そのコードの取引群を使う。店舗IDの共有は関係ない。
         owner = (lp.get(DM.LISTING_OWNER) or "").strip()
@@ -970,7 +1031,7 @@ class RealHubSpotClient:
             deals = self._deals_by_code(owner)
             return list(deals), deals
         # ★店舗IDを別会社と共有している求人は、どの会社の契約か決まらない。
-        #   別会社の取引名・要否・一次対応の条件を入れるより、空で人に回す。
+        #   別会社の取引名・要否・一次対応の条件・担当者を入れるより、空で人に回す。
         if self._shop_is_shared(lp.get("id_shop_hrhakkaa")):
             return [], {}
         ids, deals = self._resolve_deal_group(listing_id, media, login_id)
@@ -979,18 +1040,58 @@ class RealHubSpotClient:
             return [], {}
         return ids, deals
 
+    def _active_owners(self) -> Optional[set]:
+        """有効なユーザーの ID (owners API が既定で返すもの)。取れなければ None。"""
+        if "_active_owner_ids" in self.__dict__:
+            return self._active_owner_ids
+        out: set = set()
+        params: dict = {"limit": 100}
+        try:
+            while True:
+                r = self._requests.get(f"{self.BASE}/crm/v3/owners",
+                                       headers=self.headers, params=params, timeout=30)
+                r.raise_for_status()
+                d = r.json()
+                out |= {str(o.get("id")) for o in d.get("results", []) if o.get("id")}
+                after = (d.get("paging") or {}).get("next", {}).get("after")
+                if not after:
+                    break
+                params["after"] = after
+        except Exception:  # noqa: BLE001
+            return None        # 次の呼び出しで取り直す
+        self._active_owner_ids = out
+        return out
+
+    def get_deal_owner(self, listing_id: str, media: str, login_id: str) -> Optional[str]:
+        """応募の担当者 = 求人に紐付く取引群の「今の契約」(latest_live) の担当者。
+
+        2026-11-12 ユーザー指示: 求人レコードの担当者ではなく、取引をその都度読む。
+        求人の担当者は夜の同期でしか取引に追いつかないため、新しい求人では空、
+        取引の担当替えの直後は古い人になっていた。
+        決まらない (取引群が決まらない・担当者が空・無効なユーザー・一覧が取れない) ときは None
+        (無効なユーザーを書くと作成ごと失敗しうるので書かない)。
+        """
+        if not listing_id:
+            return None
+        grp = self._current_deal_group(listing_id, media, login_id)
+        if not grp:
+            return None
+        ids, deals = grp
+        did = DM.latest_live(ids, deals)
+        ow = str((deals.get(did) or {}).get("hubspot_owner_id") or "").strip() if did else ""
+        if not ow:
+            return None
+        active = self._active_owners()
+        return ow if active and ow in active else None
+
     def get_listing_consultant(self, listing_id: str, media: str = "",
                                login_id: str = "") -> Optional[str]:
         """求人の「今の契約」(応募へ取引名を写すのと同じ latest_live) のコンサル担当 (owner ID)。
         決まらない・空・取得失敗は None。"""
-        try:
-            lp = self._requests.get(
-                f"{self.BASE}/crm/v3/objects/0-420/{listing_id}"
-                f"?properties=id_shop_hrhakkaa,{DM.LISTING_OWNER}",
-                headers=self.headers, timeout=20).json().get("properties") or {}
-        except Exception:  # noqa: BLE001
+        grp = self._current_deal_group(listing_id, media, login_id)
+        if not grp:
             return None
-        ids, deals = self._listing_deal_group(lp, listing_id, media, login_id)
+        ids, deals = grp
         did = DM.latest_live(ids, deals)
         return (str(deals[did].get("consultant") or "").strip() or None) if did else None
 
@@ -1113,6 +1214,7 @@ class RealHubSpotClient:
             return None
         ids = sorted(str(x.get("toObjectId")) for x in a if x.get("toObjectId"))
         return ids[0] if ids else None
+
 
     def copy_listing_note(self, listing_id: str,
                           appointment_id: str) -> Optional[str]:
@@ -1471,7 +1573,7 @@ def build_appointment_properties(
         "hs_appointment_start": (f"{row.apply_date}T00:00:00Z"
                                  if len(row.apply_date) == 10 else ""),
     }
-    # 担当者 = applicant_owner_id の結果 (HR は取引のコンサル担当、他は求人の所有者)。未特定時は未設定
+    # 担当者 = applicant_owner_id の結果 (HR は取引のコンサル担当、AirWork は取引の担当者、他は求人の所有者)。未特定時は未設定
     if owner_id:
         props["hubspot_owner_id"] = owner_id
     # 求人側の一次対応フラグ(必要/不要)を応募者に引き継ぐ。unset/None は入れない。
@@ -1496,9 +1598,13 @@ def build_appointment_properties(
 # 主要処理
 # ============================================================================
 def process_applicant(
-    row: ApplicantRow, client: HubSpotClient, default_login_id: str = ""
+    row: ApplicantRow, client: HubSpotClient, default_login_id: str = "",
+    hold_job_ids: Optional[set] = None,
 ) -> ProcessResult:
-    """1応募行を処理 (本体は _process_applicant)。HR固有の結びつけ情報を結果に付ける。"""
+    """1応募行を処理 (本体は _process_applicant)。HR固有の結びつけ情報を結果に付ける。
+
+    hold_job_ids: 求人を取りに行っている最中の求人ID。HubSpot に求人が無ければ、
+      応募を作らず status='held' で返す (求人ができた後の回で、紐付けて作る)。"""
     dropped: list = []
     if row.extra:
         # 0-421 に無いプロパティを書くとレコードごと拒否されるので、実在するものだけにする
@@ -1506,14 +1612,15 @@ def process_applicant(
                  if hasattr(client, "known_appointment_props") else None)
         kept, dropped = hrf.filter_known_props(row.extra, known)
         row = replace(row, extra=kept)
-    res = _process_applicant(row, client, default_login_id)
+    res = _process_applicant(row, client, default_login_id, hold_job_ids)
     res.hr_applicant_id = row.hr_applicant_id
     res.dropped_props = dropped
     return res
 
 
 def _process_applicant(
-    row: ApplicantRow, client: HubSpotClient, default_login_id: str = ""
+    row: ApplicantRow, client: HubSpotClient, default_login_id: str = "",
+    hold_job_ids: Optional[set] = None,
 ) -> ProcessResult:
     """1応募行を処理。LISTING検索 → 重複検出 → APPOINTMENT 作成 → Association。
 
@@ -1593,8 +1700,10 @@ def _process_applicant(
                 fill = {}
         elif cand:
             cur = client.get_appointment_props(existing, list(cand))
-            fill = {k: v for k, v in cand.items()
-                    if not str(cur.get(k) or "").strip()}
+            # 現在値が読めなければ何も書かない (空と見て上書きしない)
+            fill = ({} if cur is None else
+                    {k: v for k, v in cand.items()
+                     if not str(cur.get(k) or "").strip()})
         if fill:
             try:
                 client.update_appointment(existing, fill)
@@ -1608,6 +1717,16 @@ def _process_applicant(
             listing_id=listing_id,
             appointment_id=existing,
             message=f"既存APPOINTMENT {existing} と (media, media_job_id, 電話, メール) 一致",
+        )
+
+    # ★2026-10-26 ユーザー指示「求人なしで入るのがだめ (基本的には)」:
+    #   求人を取りに行っている最中なら、ここでは作らない。求人ができた後の回で紐付けて作る。
+    #   取りに行っても求人が無い・待ちすぎた場合は、呼び出し側が hold から外すので従来どおり作る。
+    if not listing_id and hold_job_ids and row.media_job_id in hold_job_ids:
+        return ProcessResult(
+            status="held", applicant_key=applicant_key,
+            media=row.media, media_job_id=row.media_job_id,
+            message="求人が HubSpot にまだ無いため、求人の取得を待って作る",
         )
 
     # 3. APPOINTMENT 作成 (紐付く求人の一次対応フラグ + 所有者 + 応募先求人情報を引き継ぐ)
@@ -1667,7 +1786,8 @@ def _dedup_keys_in_run(row: "ApplicantRow") -> list:
 
 
 def run_import(
-    rows: Iterable[ApplicantRow], client: HubSpotClient, default_login_id: str = ""
+    rows: Iterable[ApplicantRow], client: HubSpotClient, default_login_id: str = "",
+    hold_job_ids: Optional[set] = None,
 ) -> list[ProcessResult]:
     results = []
     seen_in_run: set = set()
@@ -1682,7 +1802,7 @@ def run_import(
                     message="同一run内の重複 (HubSpot検索の反映待ちを回避)",
                 ))
                 continue
-            results.append(process_applicant(row, client, default_login_id))
+            results.append(process_applicant(row, client, default_login_id, hold_job_ids))
             seen_in_run.update(keys)
         except Exception as e:
             results.append(ProcessResult(

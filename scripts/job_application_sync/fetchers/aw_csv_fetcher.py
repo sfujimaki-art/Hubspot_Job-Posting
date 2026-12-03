@@ -31,9 +31,17 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
+
+try:  # パッケージ/直接実行の両対応 (この file は 2 通りの名前で import される)
+    from scripts.job_application_sync.fetchers import aw_pace as _aw_pace
+except ImportError:  # pragma: no cover
+    try:
+        from job_application_sync.fetchers import aw_pace as _aw_pace  # type: ignore
+    except ImportError:
+        import aw_pace as _aw_pace  # type: ignore
 
 
 # Phase 0b 実測 URL
@@ -252,7 +260,113 @@ async def _dump_debug(page, output_dir: Path, tag: str) -> None:
         pass
 
 
+# ★2026-11-16 (ユーザー「AirWork 側がランダムでログインパスワードを初期化してくるので、ログイン
+#   できない案件もあると思う。その時の画面のテキスト抽出もしてほしい」):
+#   ログインに失敗した画面の文字を抜き出し、スクリーンショットの横に .txt で残し、
+#   短い抜粋を失敗の理由に添える (Slack・ログで画面を開かずに原因が分かるように)。
+PAGE_TEXT_MAX = 4000
+PAGE_TEXT_MARK = " / 画面の文字: "
+PAGE_TEXT_EXCERPT = 160
+_PW_RESET_WORDS = ("再設定", "初期化", "変更してください", "有効期限", "リセット")
+
+
+def mask_page_text(text: str, secrets=()) -> str:
+    """画面の文字から ID・PW を伏せ、空白をまとめる。"""
+    out = text or ""
+    for v in secrets:
+        if v and len(v) >= 3:
+            out = out.replace(v, "****")
+    return out
+
+
+def compact_text(text: str, n: int = PAGE_TEXT_EXCERPT) -> str:
+    """1 行にまとめた先頭 n 文字 (理由に添える抜粋)。"""
+    one = " ".join((text or "").split())
+    return one[:n] + ("…" if len(one) > n else "")
+
+
+def login_text_reason(text: str) -> str:
+    """画面の文字から分かる原因 (分からなければ空)。"""
+    t = text or ""
+    if "パスワード" in t and any(w in t for w in _PW_RESET_WORDS):
+        return "パスワードの再設定を求める画面です (AirWork 側で初期化された可能性)"
+    if "ロック" in t:
+        return "アカウントがロックされている画面です"
+    if "現在ご利用いただけません" in t:
+        return "画面の表示: 現在ご利用いただけません"
+    return ""
+
+
+async def page_text(page, secrets=()) -> str:
+    """表示中の画面の文字 (入力欄の値は含まない)。取れなければ空。"""
+    js = "() => (document.body && document.body.innerText) || ''"
+    t = ""
+    # 着いた直後は描画前で空のことがある (2026-11-16 実測: 2 件中 1 件が空)。少し待って取り直す
+    for i in range(3):
+        try:
+            if i:
+                try:
+                    await page.wait_for_load_state("load", timeout=3000)
+                except Exception:  # noqa: BLE001
+                    pass
+                await page.wait_for_timeout(1000)
+            t = str(await page.evaluate(js) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+        if t.strip():
+            break
+    return mask_page_text(t, secrets)[:PAGE_TEXT_MAX]
+
+
+def save_page_text(output_dir: Path, tag: str, text: str) -> Optional[Path]:
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = output_dir / f"debug_{tag}_{ts}.txt"
+        path.write_text(text, encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
 CREATE_DONE = "__create_done__"  # mode="create" 完了マーカー (生成トリガーのみ)
+
+# ★求人一覧ファイルの古さの上限 (2026-11-12)。
+#   AirWork は作ったファイルを 24 時間残し、その間は「ダウンロードする」がすぐ出る。
+#   以前はそれをそのまま落としていたため、前日に作られたファイルの求人しか取れず、
+#   新しい求人への応募が求人なしで入った (実測 11/10: 至急の取得が 15 時間前の
+#   ファイルを落とし、その後に出した求人が無かった)。
+#   上限より古ければ「データを作成する」を押して作り直し、新しいファイルを待つ。
+EXPORT_MAX_AGE_MIN = int(os.environ.get("AW_EXPORT_MAX_AGE_MIN", "360"))
+# 至急の取得 (応募の求人が HubSpot に無い社) はほぼ毎回作り直す
+URGENT_EXPORT_MAX_AGE_MIN = int(os.environ.get("AW_URGENT_EXPORT_MAX_AGE_MIN", "10"))
+_EXPORT_TS = re.compile(r"_(\d{14})\.xlsx$", re.I)
+
+
+def export_created_at(path) -> Optional[datetime]:
+    """求人一覧 ZIP の中のファイル名 (Joblist_<番号>_<YYYYMMDDhhmmss>.xlsx) から作成日時。
+    読めなければ None (古さが分からない = 作り直さない)。"""
+    import zipfile
+    try:
+        with zipfile.ZipFile(str(path)) as z:
+            names = z.namelist()
+    except (OSError, zipfile.BadZipFile):
+        return None
+    for n in names:
+        m = _EXPORT_TS.search(n)
+        if m:
+            try:
+                return datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
+            except ValueError:
+                return None
+    return None
+
+
+def export_is_stale(created: Optional[datetime], max_age_min: Optional[int],
+                    now: Optional[datetime] = None) -> bool:
+    if created is None or max_age_min is None:
+        return False
+    return (now or datetime.now()) - created > timedelta(minutes=max_age_min)
 
 URL_DASHBOARD = "https://ats.rct.airwork.net/dashboards"
 
@@ -265,7 +379,36 @@ def _is_authenticated_url(url: str) -> bool:
       (「アカウント登録・ログイン選択」画面) で、どちらの語も含まない。
     """
     path = url.split("?")[0].split("#")[0].rstrip("/")
-    return any(path.endswith(p) for p in ("/dashboards", "/entries"))
+    # /job_offers (求人一覧) も認証済み。ログイン後にここへ着く社があり、dashboards で
+    # ないだけで毎晩「ログイン失敗」にしていた (2026-10-19、グリーンパックス)。
+    return any(path.endswith(p) for p in ("/dashboards", "/entries", "/job_offers"))
+
+
+def _login_stop_url(url: str) -> bool:
+    """ログインの結果として、待っても先に進まない画面か (ID/PW誤り・規約の再同意)。"""
+    return "login_failed=true" in url or "usage_re_agreement" in url
+
+
+def _login_fail_tag(url: str) -> str:
+    """スクリーンショットの名前に入れる短い原因 (英数字だけ)。"""
+    if "login_failed=true" in url:
+        return "idpw"
+    if "usage_re_agreement" in url:
+        return "re_agreement"
+    if url.split("?")[0].rstrip("/").endswith("/interaction"):
+        return "interaction"
+    return "other"
+
+
+def login_fail_reason(url: str) -> str:
+    """ログイン後に着いた画面 → 原因の短い言葉 (例外文と Slack の分類に使う)。"""
+    if "login_failed=true" in url:
+        return "ID か PW が違います"
+    if "usage_re_agreement" in url:
+        return "利用規約の再同意が必要です"
+    if url.split("?")[0].rstrip("/").endswith("/interaction"):
+        return "エアワークの利用登録・ログイン選択の画面です (このIDにエアワークが紐付いていない可能性)"
+    return "管理画面に入れません"
 
 
 async def establish_aw_session(
@@ -293,6 +436,7 @@ async def establish_aw_session(
         ctx = await browser.new_context(accept_downloads=True,
                                         viewport=VIEWPORT,
                                         storage_state=str(sp))
+        await _aw_pace.install(ctx)   # ページの移動は PC 全体で 1 秒以上あける
         page = await ctx.new_page()
         try:
             await page.goto(URL_DASHBOARD, wait_until="domcontentloaded",
@@ -316,6 +460,7 @@ async def establish_aw_session(
 
     # 2) full login (初回 or セッション切れ)
     ctx = await browser.new_context(accept_downloads=True, viewport=VIEWPORT)
+    await _aw_pace.install(ctx)       # ページの移動は PC 全体で 1 秒以上あける
     page = await ctx.new_page()
     await page.goto(URL_LOGIN, wait_until="domcontentloaded", timeout=45000)
     # airwork → connect.airregi.jp のリダイレクト完了と描画を待つ (best effort)
@@ -331,6 +476,7 @@ async def establish_aw_session(
         await _log_login_diag(page, "form_not_found")
         if output_dir:
             await _dump_debug(page, output_dir, "login_form_not_found")
+            save_page_text(output_dir, "login_form_not_found", await page_text(page, (login_id, password)))
         raise RuntimeError(
             f"AirRegi SSO のID/PWフィールド未検出 (login_id={login_id})"
         )
@@ -339,16 +485,39 @@ async def establish_aw_session(
         await _log_login_diag(page, "submit_not_found")
         if output_dir:
             await _dump_debug(page, output_dir, "login_submit_not_found")
+            save_page_text(output_dir, "login_submit_not_found", await page_text(page, (login_id, password)))
         raise RuntimeError("AirRegi SSO の submit ボタン未検出")
+    # 管理画面に着くまで待つ。ID/PW誤り・規約の再同意の画面に着いたら待たずに失敗にする
+    # (2026-10-19: 毎晩の 38 社が 1 社 45 秒ずつ待っていた)。
+    err: Optional[Exception] = None
     try:
-        await page.wait_for_url("**/dashboards*", timeout=45000)
+        # wait_until="commit": 管理画面の読み込み (load) の完了までは待たない。
+        # (2026-10-20 笠岡***: dashboards に着いていたのに load が 45 秒で終わらず失敗にしていた)
+        await page.wait_for_url(
+            lambda u: _is_authenticated_url(u) or _login_stop_url(u), timeout=45000,
+            wait_until="commit")
     except Exception as e:  # noqa: BLE001
+        err = e
+    if not _is_authenticated_url(page.url):
+        reason = login_fail_reason(page.url)
+        tag = f"login_failed_{_login_fail_tag(page.url)}"
+        # ★2026-10-23: /interaction で止まる社は画面に「現在ご利用いただけません」と出ていた。
+        # ★2026-11-16: 画面の文字を全部抜き出し、分かる原因 (PW の再設定など) と抜粋を添える。
+        text = await page_text(page, (login_id, password))
+        why = login_text_reason(text)
+        if why and why not in reason:
+            reason += f" / {why}"
         if output_dir:
-            await _dump_debug(page, output_dir, "login_failed")
+            # スクリーンショットの名前に原因を入れる (ユーザー「スクリーンショットがほしい」2026-10-23)
+            await _dump_debug(page, output_dir, tag)
+            save_page_text(output_dir, tag, "url: " + _safe_url(page.url) + "\n\n" + text)
+        # 画面の文字は最後に置く (alert_text.classify_aw_error はこの前までで分類する。
+        # 画面の文字に「403」等が含まれても分類を誤らないように)
         raise RuntimeError(
-            f"ログイン後 dashboards に遷移せず (login_id={login_id}, "
-            f"last_url={page.url[:80]})"
-        ) from e
+            f"ログイン後 dashboards に遷移せず: {reason} "
+            f"(login_id={login_id}, last_url={page.url[:80]})"
+            + (f"{PAGE_TEXT_MARK}{compact_text(text)}" if text else "")
+        ) from err
 
     # 3) 新セッション保存 (次回から再利用)
     if sp:
@@ -453,6 +622,7 @@ async def fetch_aw_xlsx(
     poll_interval_sec: int = 30,
     mode: str = "full",
     storage_state_path: Optional[Path] = None,
+    max_age_min: Optional[int] = None,
 ):
     """mode:
       - "full"    : login→生成→DL (従来動作, Path返却)
@@ -537,6 +707,11 @@ async def fetch_aw_xlsx(
             #   → ポーリング毎にフルリロードして BTN_DOWNLOAD を再判定する (timeout大幅短縮)。
             deadline = time.time() + timeout_min * 60
             first_iter = True
+            # 作り直し (mode=full だけ)。fresh_after が入ったら、それ以降に作られたファイルを待つ
+            if mode == "full" and max_age_min is None:
+                max_age_min = EXPORT_MAX_AGE_MIN
+            fresh_after: Optional[datetime] = None
+            stale_path: Optional[Path] = None
             while time.time() < deadline:
                 if not first_iter:
                     # フルリロードで生成完了状態を反映させる (BTN_REFRESHより確実)
@@ -562,6 +737,33 @@ async def fetch_aw_xlsx(
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     out_path = output_dir / f"aw_{login_file_tag(login_id)}_{ts}.zip"
                     await dl.save_as(str(out_path))
+                    if mode != "full":
+                        return out_path
+                    created = export_created_at(out_path)
+                    if fresh_after is None:
+                        if not export_is_stale(created, max_age_min):
+                            return out_path
+                        # 古い → 作り直す
+                        if not await _click_button_by_text(page, BTN_CREATE):
+                            await _dump_debug(page, output_dir, "recreate_btn_missing")
+                            print(f"  [aw_export] 作り直しのボタンが無いため、"
+                                  f"{created:%m/%d %H:%M} に作られたファイルを使う", flush=True)
+                            return out_path
+                        print(f"  [aw_export] {created:%m/%d %H:%M} に作られたファイルなので"
+                              f"作り直す", flush=True)
+                        stale_path = out_path
+                        # AirWork と PC の時計のずれを 2 分見込む
+                        fresh_after = datetime.now() - timedelta(minutes=2)
+                        deadline = time.time() + timeout_min * 60
+                        await asyncio.sleep(max(poll_interval_sec, 60))
+                        continue
+                    if created is not None and created < fresh_after:
+                        # まだ前のファイルが出ている (新しいファイルの作成中)
+                        out_path.unlink(missing_ok=True)
+                        await asyncio.sleep(max(poll_interval_sec, 60))
+                        continue
+                    if stale_path is not None:
+                        stale_path.unlink(missing_ok=True)
                     return out_path
 
                 # 求人ゼロ検知: 「データがありません」が出ていれば即 empty で返す
@@ -577,6 +779,11 @@ async def fetch_aw_xlsx(
                 # collect は待たない (生成済み前提)。短間隔で数回だけ確認
                 await asyncio.sleep(5 if mode == "collect" else poll_interval_sec)
 
+            if stale_path is not None:
+                # 作り直しが時間内に終わらなかった: 前のファイルで続ける (従来と同じ結果)
+                print(f"  [aw_export] 作り直しが {timeout_min} 分で終わらず、"
+                      f"前のファイルを使う", flush=True)
+                return stale_path
             if mode == "collect":
                 # Phase2で生成物が未完 = Phase1未実行/生成中 → 再キュー対象
                 raise AWNotReadyError(

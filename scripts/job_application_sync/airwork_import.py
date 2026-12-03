@@ -83,10 +83,16 @@ from dotenv import load_dotenv
 try:  # パッケージ実行/スクリプト直実行の両対応 (CIは直実行)
     from . import end_vanished_listings as _ev
     from . import listing_stage as _stage
+    from . import aw_honbun as _honbun
+    from . import aw_changes as _changes
+    from . import map_address as _addr
     from . import private_log as plog
 except ImportError:  # pragma: no cover
     import end_vanished_listings as _ev  # type: ignore
     import listing_stage as _stage  # type: ignore
+    import aw_honbun as _honbun  # type: ignore
+    import aw_changes as _changes  # type: ignore
+    import map_address as _addr  # type: ignore
     import private_log as plog  # type: ignore
 
 try:
@@ -370,6 +376,10 @@ def load_aw_xlsx(path: str | Path, sheet: str = AW_XLSX_DEFAULT_SHEET,
             )
 
         idx = {h: i for i, h in enumerate(headers)}
+        en_keys = _honbun.header_keys(headers)
+        # 全列の変更検知 (2026-11-24): 列ごとの指紋と列名
+        all_cols = _changes.column_keys(headers)
+        col_labels = _changes.labels(all_cols)
         rows: list[dict] = []
         for raw in rows_iter:
             if raw is None:
@@ -390,6 +400,11 @@ def load_aw_xlsx(path: str | Path, sheet: str = AW_XLSX_DEFAULT_SHEET,
                     row[key] = "" if v is None else str(v).strip()
                 else:
                     row[key] = ""
+            # 求人票の本文 (2026-11-24): 12 項目を「列名：値」でつないだ全文
+            row["aw_honbun"] = _honbun.compose_aw_honbun(
+                {k: raw[i] for i, k in enumerate(en_keys) if i < len(raw)}) or ""
+            row["aw_colhash"] = _changes.digest(all_cols, raw)
+            row["aw_col_labels"] = col_labels
             row["airwork_account_login_id"] = login_id
             rows.append(row)
     finally:
@@ -492,6 +507,9 @@ def find_hubspot_jobs(media_job_ids: list[str], login_id: str) -> dict[str, dict
         # ステージ保護判定に必要 (2026-08-06): 現ステージが
         # 選考進行中/採用決定なら機械は上書きしない
         "hs_pipeline_stage",
+        _honbun.PROP_AW_HONBUN,   # 前回と同じなら書かない (2026-11-24)
+        _changes.PROP_COL_HASH,   # 全列の指紋: 前回と比べて変わった列を出す (2026-11-24)
+        _addr.PROP_JOB_ADDRESS,   # 地図用の住所: 前回と同じなら書かない (2026-11-26)
     ]
     headers = _headers()
     for i in range(0, len(media_job_ids), 100):
@@ -542,7 +560,7 @@ def find_published_listings_for_login(login_id: str) -> list[dict]:
         body = {
             "limit": 100,
             "properties": ["id_airwork", PROP_AW_LOGIN_ID, PROP_HS_KYUUJIN_STATUS,
-                           "hs_pipeline_stage"],
+                           "hs_pipeline_stage", "url_airwork"],
             "filterGroups": [{"filters": [
                 {"propertyName": PROP_AW_LOGIN_ID, "operator": "EQ", "value": login_id},
                 {"propertyName": PROP_HS_KYUUJIN_STATUS, "operator": "EQ", "value": "公開中"},
@@ -677,6 +695,20 @@ def build_update_props(row: dict, existing_props: dict, today_iso: str,
         if v:
             p[hs_prop] = v
 
+    # 求人票の本文 (2026-11-24): 前回と同じなら書かない (変更履歴を増やさない)
+    honbun = row.get("aw_honbun") or ""
+    if honbun and _honbun.normalize(honbun) != _honbun.normalize(
+            (existing_props or {}).get(_honbun.PROP_AW_HONBUN)):
+        p[_honbun.PROP_AW_HONBUN] = honbun
+
+    # 地図用の住所 (2026-11-26): 本文の「勤務地：」から番地まで。今と同じなら書かない
+    addr = _addr.extract(honbun)
+    if _addr.changed(addr, (existing_props or {}).get(_addr.PROP_JOB_ADDRESS)):
+        p[_addr.PROP_JOB_ADDRESS] = addr
+
+    # 全列の変更検知 (2026-11-24): 指紋が変わったときだけ、指紋・変わった日時・列名を書く
+    p.update(_changes.change_props(row, existing_props, now_iso))
+
     # login表現の正規化 (2026-07-27): 旧数値client_code格納の既存LISTINGを
     # bid(顧客管理シートのログインID)へ収束させる。deal-assocのlogin→管理メール
     # →Deal突合が効くようになる。login_id非空時のみ・値が異なる時のみ書く。
@@ -725,6 +757,13 @@ def build_create_props(row: dict, today_iso: str, now_iso: str,
 
     # 求人詳細 (仕事内容/職種/勤務地/勤務形態/給与形態/勤務時間) を LISTING に格納
     p.update(_aw_listing_detail_props(row))
+    if row.get("aw_honbun"):
+        p[_honbun.PROP_AW_HONBUN] = row["aw_honbun"]
+    addr = _addr.extract(row.get("aw_honbun"))
+    if addr:  # 地図用の住所 (2026-11-26)
+        p[_addr.PROP_JOB_ADDRESS] = addr
+    if row.get("aw_colhash"):  # 初回の指紋 (変更とは扱わない)
+        p[_changes.PROP_COL_HASH] = row["aw_colhash"]
 
     # 求人名 = LISTING 必須プロパティ (Phase 0b HR編で判明)
     p["hs_name"] = row.get("job_name") or f"Air Work求人 {jid}"
@@ -915,15 +954,19 @@ def run(input_path: str, login_id: str, dry_run: bool = True,
     ends: list[dict] = []
     end_preview: list[dict] = []
     end_skipped_cap = 0
+    end_search_failed = False
+    end_confirm: dict = {}
     end_checked = export_is_complete(len(rows), len(valid_rows), skipped_no_id,
                                      limit, login_id)
     if end_checked and (not dry_run or os.environ.get("HUBSPOT_ACCESS_TOKEN")):
         try:
             in_export = {str(j).strip() for j in media_job_ids}
             published = find_published_listings_for_login(login_id)
+            vanished = []
             for lst in published:
                 if str(lst["properties"].get("id_airwork")).strip() in in_export:
                     continue
+                vanished.append(lst)
                 props = build_end_missing_props(lst["properties"], now_iso,
                                                 source_filename)
                 ends.append({"id": lst["id"], "properties": props})
@@ -931,12 +974,35 @@ def run(input_path: str, login_id: str, dry_run: bool = True,
                                     "hubspot_id": lst["id"], "properties": props})
             # 安全弁 (2026-10-15): 公開中の MAX_END_RATIO を超える終了は、壊れた取得の疑いなので見送る
             if _ev.over_cap(len(ends), len(published)):
-                end_skipped_cap = len(ends)
                 print(f"WARN: 終了予定 {len(ends)} 件が公開中 {len(published)} 件の"
-                      f" {int(_ev.MAX_END_RATIO * 100)}% を超えるため、この口座の公開終了は見送り")
-                ends, end_preview = [], []
+                      f" {int(_ev.MAX_END_RATIO * 100)}% を超えるため、公開ページで確かめた分だけ終了")
+                # ★2026-10-23 (ユーザー決定 案A): ネットが生きている回に公開ページが無く、
+                #   次の夜にもう一度見ても無い求人だけを公開終了にする (aw_end_confirm)。
+                keep: set = set()
+                try:
+                    from scripts.job_application_sync import aw_end_confirm as _conf
+                    controls = [l for l in published
+                                if str(l["properties"].get("id_airwork")).strip() in in_export]
+                    checked = _conf.check_pages(vanished, controls, recruit_site_url)
+                    dec = _conf.decide(login_id, [l["id"] for l in vanished], checked,
+                                       dry_run=dry_run)
+                    keep = dec["confirm"]
+                    end_confirm = {"net_ok": checked["net_ok"], "gone": len(checked["gone"]),
+                                   "alive": len(checked["alive"]),
+                                   "unknown": checked["unknown"],
+                                   "first_seen": dec["first"], "confirmed": len(keep)}
+                except Exception as e:  # noqa: BLE001
+                    keep = set()
+                    end_confirm = {"error": type(e).__name__}
+                    print(f"WARN: 公開ページの確認に失敗したため公開終了は見送り: {type(e).__name__}")
+                end_skipped_cap = len(ends) - len([x for x in ends if x["id"] in keep])
+                end_preview = [x for x in end_preview if x["hubspot_id"] in keep]
+                ends = [x for x in ends if x["id"] in keep]
+                print(f"  公開ページの確認: {end_confirm} → 公開終了 {len(ends)} 件 / "
+                      f"見送り {end_skipped_cap} 件")
         except Exception as e:
             ends, end_preview = [], []
+            end_search_failed = True
             print(f"WARN: 公開中求人の検索に失敗したため公開終了は見送り: {type(e).__name__}")
 
     summary = {
@@ -944,6 +1010,8 @@ def run(input_path: str, login_id: str, dry_run: bool = True,
         "login_id": login_id,
         "ends_planned": len(ends),
         "ends_skipped_cap": end_skipped_cap,
+        "end_search_failed": end_search_failed,
+        "end_confirm": end_confirm,
         "export_complete": bool(end_checked),
         "csv_total_rows": len(rows),   # キー名は後方互換のため csv_ を維持
         "skipped_no_id": skipped_no_id,
@@ -957,6 +1025,10 @@ def run(input_path: str, login_id: str, dry_run: bool = True,
 
     print("\n--- 集計 ---")
     print(f"  更新予定: {len(updates)} 件")
+    n_changed = sum(1 for u in updates
+                    if _changes.PROP_CHANGED_AT in u["properties"])
+    summary["content_changed"] = n_changed
+    print(f"  内容が変わった求人 (全列の比較): {n_changed} 件")
     print(f"  新規作成予定 (01/02とも): {len(creates)} 件")
     print(f"  エクスポートから消えた公開中→公開終了予定: {len(ends)} 件")
     if skipped_01_new:
@@ -976,10 +1048,26 @@ def run(input_path: str, login_id: str, dry_run: bool = True,
         u_ok, u_ng, u_err = batch_update(updates)
         c_ok, c_ng, c_err, idmap = batch_create(creates)
         e_ok, e_ng, e_err = batch_update(ends)
+        # ★2026-10-23: 公開ページで確かめて終了にした求人を台帳へ。終了にした求人が
+        #   エクスポートに再び公開中で載ったら (上の更新で公開中に戻る) 数える。
+        reopened = 0
+        try:
+            from scripts.job_application_sync import aw_end_confirm as _conf
+            if end_confirm.get("confirmed") and not e_ng:
+                _conf.mark_ended(login_id, [x["id"] for x in ends])
+            reopened = _conf.note_reopened(
+                [u["id"] for u in updates
+                 if u["properties"].get(PROP_HS_KYUUJIN_STATUS) == "公開中"])
+        except Exception as e:  # noqa: BLE001
+            print(f"WARN: 公開終了の台帳を更新できませんでした: {type(e).__name__}")
+        summary["ends_reopened"] = reopened
         summary.update({
             "ends_ok": e_ok, "ends_ng": e_ng,
             "updates_ok": u_ok, "updates_ng": u_ng,
             "creates_ok": c_ok, "creates_ng": c_ng,
+            # 求人ID → LISTING の id (既存 + 今回作成)。応募の自己修復が、作った直後の
+            # 求人を Search の反映を待たずに使うため (2026-10-13)。
+            "listing_ids": {**{j: v["id"] for j, v in existing.items()}, **idmap},
         })
         print(f"  更新: OK={u_ok} NG={u_ng}")
         print(f"  作成: OK={c_ok} NG={c_ng}")

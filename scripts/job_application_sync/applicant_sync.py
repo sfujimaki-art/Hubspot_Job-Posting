@@ -29,7 +29,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -51,13 +53,80 @@ from scripts.job_application_sync.fetchers import account_loader as al  # noqa: 
 from scripts.job_application_sync.fetchers import aw_applicant_fetcher as af  # noqa: E402
 from scripts.job_application_sync import private_log as plog  # noqa: E402
 from scripts.job_application_sync import hr_applicant_fields as hrf  # noqa: E402
+from scripts.job_application_sync import aw_prefetch  # noqa: E402
+from scripts.job_application_sync.fetchers import aw_pace  # noqa: E402
+from scripts.job_application_sync import alert_text  # noqa: E402
+from scripts.job_application_sync import report_sheet  # noqa: E402
+from scripts.job_application_sync.fetchers import aw_urgent_queue  # noqa: E402
+from scripts.job_application_sync.http_session import http as _http  # noqa: E402
+
+
+def _norm_mail(s: str) -> str:
+    return str(s or "").strip().lower()
+
+
+def _first_report_today(ledger, kind: str, key: str) -> bool:
+    """同じ失敗の Slack 報告を 1 日 1 回にする。今日まだ送っていなければ True。
+
+    ★2026-10-16: 上限 (3回) を超えた社は、5分ごとの回のたびに同じ失敗を送っていた
+      (Slack に「9回試行済」「11回試行済」が並ぶ)。再試行はこれまでどおり続ける。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    if ledger.meta(kind, key).get("day") == today:
+        return False
+    ledger.set_meta(kind, key, day=today)
+    return True
+
+def _report_sheet1_health(ledger, cutoff_iso: str, dry_run: bool) -> None:
+    """シート1の読み取りの異常 (見出しが無い・応募が0件・媒体を判別できない) を
+    ログに出し、Slack に 1 日 1 回知らせる (2026-10-19)。
+
+    ★10/17 19:10〜10/19 8:45、見出しの行が通知メールで上書きされ、エラーにならずに
+      「0件」で終わり続けた。約37時間だれも気づけなかった。
+    """
+    d = aq.LAST_S1_DIAG
+    if not d:
+        return
+    print(f"[applicant_sync] シート1: 列={d.get('column_source')} "
+          f"見出しで引けない列={d.get('missing_by_name') or 'なし'} "
+          f"1行目がメール={d.get('header_is_mail')} 期間内の応募行={d.get('recent_app_rows')} "
+          f"(AW={d.get('recent_aw')} HR={d.get('recent_hr')})", flush=True)
+    for kind, msg in alert_text.sheet1_health_messages(d, cutoff_iso):
+        print(f"  ⚠️ シート1の異常: {kind}", flush=True)
+        if _first_report_today(ledger, "s1_health", kind):
+            slack_notify(dry_run=dry_run, message=msg)
+            if not dry_run:
+                # 列を決められずに例外で終わる回は最後の保存まで行かないので、ここで残す
+                ledger.save()
+
 from scripts.job_application_sync import reclogi_applicants as reclogi  # noqa: E402
 
 MAX_ATTEMPTS = 3
+# ★2026-10-26 ユーザー指示「求人なしで入るのがだめ (基本的には)」:
+#   応募の求人が HubSpot に無いときは、至急の取得 (aw_urgent_queue) が求人を作るまで
+#   その応募を作らずに待つ (台帳は WAIT_JOB、試行回数は数えない)。至急の取得は 5 分ごとで、
+#   実測は応募から約 9 分で求人ができた (2026-10-26 14:20 → 14:28)。
+#   取りに行っても求人が無い (終わった求人など)・この時間を超えたら、従来どおり求人なしで作る。
+HOLD_MAX_MIN = float(os.environ.get("JAS_AW_HOLD_MAX_MIN", "60"))
 LOCK_STALE_SEC = 15 * 60
-# BAN対策: 1run あたり新規ログインするAWアカウント数の上限。
-# 5分バッチで少しずつ捌く(全106社なら ~9run/~45分に分散)。session再利用で2回目以降は再ログインなし。
-MAX_AW_ACCOUNTS_PER_RUN = int(os.environ.get("JAS_MAX_AW_PER_RUN", "12"))
+# 1run あたりに処理する AW アカウント数の上限。
+# ★2026-10-13: 目標は「1社1分以内・10並列・50社5分」(ユーザー指定)。
+#   以前は BAN 対策で 12社を1社ずつ順に処理し、1社に数分〜30分かかっていた。
+MAX_AW_ACCOUNTS_PER_RUN = int(os.environ.get("JAS_MAX_AW_PER_RUN", "50"))
+# 同時に処理する AW アカウント数 (HubSpot 取り込みを社ごとに並列)
+AW_PARALLEL = max(1, int(os.environ.get("JAS_AW_PARALLEL", "10")))
+# AirWork へ同時にアクセスする (ブラウザを開く) 社の数。既定 1 = 1社ずつ。
+# ★2026-10-13: 10社同時にブラウザでアクセスした回で、AirWork の CloudFront が
+#   「403 Request blocked」を返し、この PC からのアクセスが約45分ブロックされた
+#   (18:41〜19:27 に解除を確認)。1社ずつの回では一度も起きていない。
+#   ログイン・CSV取得・求人取得 (自己修復) は 1 社ずつ、HubSpot 側だけ並列にする。
+# ★2026-10-16 既定を 5 に (ユーザー指示「同時に1社は拡大してよい。30〜50秒ランダムにずらす」)。
+#   社の始まりは aw_pace.wait_company_turn で PC 全体 30〜50 秒ずつずれるので、
+#   10社同時に始めた 10/13 18:41 の回 (403) のような一斉アクセスにはならない。
+AW_BROWSER_PARALLEL = max(1, int(os.environ.get("JAS_AW_BROWSER_PARALLEL", "5")))
+_AW_BROWSER = threading.Semaphore(AW_BROWSER_PARALLEL)
+# 応募日時の記録ファイルへの追記は 1 スレッドずつ (読み→追記の間に割り込ませない)
+_APPLY_LOG_LOCK = threading.Lock()
 # 5分ごとの sync 末尾で拾い直す件数の上限。対象は「対象外」の応募のみで
 # 実測180件のため 500 で十分足りる。増えたら envで調整する。
 RELINK_LIMIT_PER_SYNC = int(os.environ.get("JAS_RELINK_PER_SYNC", "500"))
@@ -174,6 +243,16 @@ class Ledger:
         if error:
             e["last_error"] = error[:300]
 
+    def mark_wait(self, row_id: str, company: str, reason: str) -> None:
+        """求人ができるのを待つ (WAIT_JOB)。試行回数は数えない。待ち始めは最初の 1 回だけ記録する。"""
+        e = self.data.setdefault(row_id, {"attempts": 0})
+        if e.get("status") != "WAIT_JOB" or not e.get("wait_since"):
+            e["wait_since"] = datetime.now().isoformat()
+        e["status"] = "WAIT_JOB"
+        e["wait_company"] = company
+        e["last_error"] = reason[:300]
+        e["updated"] = datetime.now().isoformat()
+
     def bump(self, row_id: str, error: str) -> int:
         e = self.data.setdefault(row_id, {"attempts": 0})
         e["attempts"] = e.get("attempts", 0) + 1
@@ -191,9 +270,14 @@ class Ledger:
 # ============================================================================
 # Slack 通知 (放置ゼロ: 失敗を必ず報告)
 # ============================================================================
-def slack_notify(message: str, dry_run: bool = False) -> bool:
+def slack_notify(message: str, dry_run: bool = False, rows: Optional[list] = None) -> bool:
     # dry-run 時は実送信せず表示のみ (テストのSlackノイズ防止)
     # ★本文は会社名を含むので公開ログには出さない (2026-10-09)。非公開ログへ。
+    # rows: 通知の対象一覧 (report_sheet.row)。集約シートのタブに書き、URL を本文の末尾に付ける
+    #   (2026-10-23 ユーザー指示「対象案件 (特にエラー) をレポートで Slack に」)。
+    if rows and not dry_run:
+        message += report_sheet.link_line(
+            report_sheet.publish(report_sheet.TAB_APPLICANTS, rows), rows)
     if dry_run:
         plog.public(f"[slack(dry-run,未送信)] {len(message)}字 (本文は非公開ログ)")
         plog.detail("slack_unsent", reason="dry-run", message=message)
@@ -203,8 +287,18 @@ def slack_notify(message: str, dry_run: bool = False) -> bool:
         plog.public(f"[slack未設定] {len(message)}字 (本文は非公開ログ)")
         plog.detail("slack_unsent", reason="webhook未設定", message=message)
         return False
+    # ★出どころを先頭に付ける (2026-10-16)。専用PCと Actions が同じ Webhook に同じ形式で
+    #   送るので、Slack 上でどちらからの通知か見分けられなかった。
+    tag = alert_text.source_tag()
+    if tag not in message[:30]:
+        message = (message.replace("⚠️ ", f"⚠️ {tag} ", 1) if message.startswith("⚠️ ")
+                   else f"{tag} {message}")
     try:
         r = requests.post(url, json={"text": message}, timeout=15)
+        if r.status_code != 200:
+            # ★以前は 200 以外を黙って False にしていた。届いていないことが誰にも見えない
+            plog.public(f"[slack送信失敗] HTTP {r.status_code} (本文は非公開ログ)")
+            plog.detail("slack_unsent", reason=f"HTTP {r.status_code}", message=message)
         return r.status_code == 200
     except requests.RequestException as e:
         # 例外文は Webhook の URL を含みうるので型名だけ
@@ -241,19 +335,23 @@ def _missing_aw_listings(job_ids: list[str], token: str) -> list[str]:
         body = {"filterGroups": [{"filters": [
             {"propertyName": "id_airwork", "operator": "IN", "values": chunk}]}],
             "properties": ["id_airwork"], "limit": 200}
-        r = requests.post(
+        r = _http.post(
             "https://api.hubapi.com/crm/v3/objects/0-420/search",
             headers=H, json=body, timeout=30)
+        # ★失敗の応答 (429 等) を「結果0件」と読むと、全部を欠落と見て
+        #   不要な求人取得 (約40秒〜) が走る。失敗は例外にする (呼び出し側が握る)。
+        r.raise_for_status()
         for o in r.json().get("results", []):
             v = (o.get("properties") or {}).get("id_airwork")
             if v:
                 exist.add(v)
-        time.sleep(0.1)
     return [j for j in ids if j not in exist]
 
 
 def _ensure_aw_jobs(bid: str, b_pw: str, missing: list[str], out_dir: Path,
-                    absent_out: Optional[list] = None) -> int:
+                    absent_out: Optional[list] = None,
+                    listing_ids_out: Optional[dict] = None,
+                    company: str = "") -> int:
     """自己修復: 応募の求人LISTINGが欠落 → その社の求人をfetch(session再利用)して upsert.
 
     生成待ちあり(timeout_min分)。欠落時のみ発火。
@@ -269,6 +367,13 @@ def _ensure_aw_jobs(bid: str, b_pw: str, missing: list[str], out_dir: Path,
       取れなかったIDを必ず報告する。
 
     absent_out: 渡されたら、取れなかった求人IDをここへ足す (呼び出し側が台帳に覚える)。
+    listing_ids_out: 渡されたら、求人ID → LISTING id (既存+今回作成) を入れる。
+
+    ★2026-10-13: 取れたかどうかを、取り込みの結果 (作った LISTING の id) で判定する。
+      以前は作成の直後に Search で数え直していたが、Search への反映には数秒かかる。
+      その間に数えると、作れた求人まで「取れなかった」と判定され、台帳に
+      「一覧に無い求人」として永続化される (以後は取り直さない)。続く固定の
+      15秒待ちもこの反映待ちのためだったので、不要になった。
     """
     from scripts.job_application_sync.fetchers import aw_csv_fetcher as awf
     from scripts.job_application_sync.fetchers.aw_orchestrator import (
@@ -279,18 +384,26 @@ def _ensure_aw_jobs(bid: str, b_pw: str, missing: list[str], out_dir: Path,
         bid, b_pw, out_dir, headless=True, mode="full",
         # 5分バッチに20分待ちを持ち込まない(既定8分。envで調整可)。
         timeout_min=int(os.environ.get("JAS_SELFHEAL_TIMEOUT_MIN", "8")),
-        storage_state_path=_session_path(bid)))
+        storage_state_path=_session_path(bid),
+        max_age_min=awf.URGENT_EXPORT_MAX_AGE_MIN))
     # run_xlsx は .xlsx 限定のため ZIP から展開する (旧実装はZIP直渡しの潜在バグ)。
     xlsx_path = _extract_xlsx_from_zip(Path(zip_path))
     # login_id=bid で LISTING を作成 (応募linkと同じキーに揃える)。
     # client_code はXLSX側と異なるため strict_client_code=False。
-    air.run_xlsx(xlsx_path, login_id=bid, dry_run=False,
-                 strict_client_code=False)
-    # 要求したIDのうち、まだLISTINGが無いもの = 取れなかったもの。
-    # 既存の _missing_aw_listings を再利用する(同じ判定を2度書かない)。
-    still = _missing_aw_listings(missing, os.environ.get("HUBSPOT_ACCESS_TOKEN", ""))
+    summ = air.run_xlsx(xlsx_path, login_id=bid, dry_run=False,
+                        strict_client_code=False) or {}
+    lids = summ.get("listing_ids")
+    if lids is not None:
+        # 要求したIDのうち、取り込み後も LISTING の id が無いもの = 取れなかったもの
+        still = [j for j in missing if j not in lids]
+        if listing_ids_out is not None:
+            listing_ids_out.update(lids)
+    else:  # 取り込みの結果に id が無いとき (旧版) は従来どおり Search で数える
+        still = _missing_aw_listings(missing, os.environ.get("HUBSPOT_ACCESS_TOKEN", ""))
     got = [x for x in missing if x not in still]
-    if absent_out is not None:
+    # 作成に失敗した求人があった回は「一覧に無い」と覚えない (次の回で取り直す)。
+    # 覚えると以後は取りに行かず、その求人への応募が紐付かないままになる。
+    if absent_out is not None and not summ.get("creates_ng"):
         absent_out.extend(still)
     if still:
         msg = (f"⚠️ AirWorkの求人を取得できませんでした (login={mask_secret(bid)})\n"
@@ -303,7 +416,11 @@ def _ensure_aw_jobs(bid: str, b_pw: str, missing: list[str], out_dir: Path,
                "relinkでも救済されません")
         print(f"[selfheal] {msg}", flush=True)
         try:
-            slack_notify(msg)
+            slack_notify(msg, rows=[report_sheet.row(
+                "応募の求人の取得", "NG", company, f"求人ID {j}",
+                "エアワークのエクスポートに、この求人がありません",
+                "エアワークで公開中か確かめてください。公開を終えた求人なら対応不要です")
+                for j in still])
         except Exception:  # noqa: BLE001
             pass
     return len(got)
@@ -379,19 +496,77 @@ def order_aw_groups(cands: list, failed_before) -> list:
     return sorted(cands, key=lambda c: bool(failed_before(c[0])))
 
 
+def hold_job_ids(missing, hold_since: dict, tried: set, now: Optional[float] = None,
+                 pending: Optional[set] = None) -> set:
+    """応募を作らずに待つ求人ID。至急の取得がまだ取りに行っていないもの。
+
+    - 至急の取得の順番待ち (pending) に入っている求人は、時間で打ち切らずに待つ。
+      取得が済む (成功 / 3 回失敗) と tried に移り、そこで待ちをやめる。
+    - 順番待ちに無い求人 (積めなかった等) は、待ち始めから HOLD_MAX_MIN 分まで待つ。
+      待ち始めの記録が無ければ今から待つ。
+
+    ★2026-11-16: 以前は順番待ちの求人も HOLD_MAX_MIN 分で打ち切っていた。PC を止めると
+      止めていた時間も待ちに数えられ、再開直後に求人なしで応募を作ってしまう。また止めて
+      いた間に増えた求人で順番待ちが長くなると、取りに行く前に打ち切られる。
+    """
+    now = time.time() if now is None else now
+    pending = pending or set()
+    return {j for j in missing
+            if j not in tried and (j in pending
+                                   or now - hold_since.get(j, now) < HOLD_MAX_MIN * 60)}
+
+
+def _urgent_pending_job_ids() -> set:
+    try:
+        return aw_urgent_queue.pending_job_ids()
+    except Exception:  # noqa: BLE001 — 読めなければ時間の上限だけで判断する
+        return set()
+
+
+def wait_job_due(entry: dict, urgent_waiting_companies: set,
+                 now: Optional[datetime] = None) -> bool:
+    """WAIT_JOB の行を取り直してよいか。至急の取得の待ち行列にその社が無い (取り終えた) なら
+    取り直す。待ち行列にある間は、時間がたっても取り直さない (取り直しても待つだけで、
+    AirWork へのログインが増えるだけ。2026-11-16、PC を止めていた間の待ちの扱い)。"""
+    try:
+        datetime.fromisoformat(entry.get("wait_since") or "")
+    except ValueError:
+        return True
+    return (entry.get("wait_company") or "") not in urgent_waiting_companies
+
+
 def process_aw_account(
     company: str, b_ids: list[str], b_pw: str,
     out_dir: Path, dry_run: bool = True,
     allow_acquire: bool = False,
     known_absent: Optional[set] = None,
+    hold_since: Optional[dict] = None,
 ) -> dict:
     """AW 1アカウントの応募を取得→登録し、結果のログインID・パスワードを伏せて返す。"""
     res = _process_aw_account_raw(company, b_ids, b_pw, out_dir, dry_run, allow_acquire,
-                                  known_absent=known_absent)
+                                  known_absent=known_absent, hold_since=hold_since)
     res["error"] = scrub_secrets(res.get("error", ""), list(b_ids or []),
                                  passwords=[b_pw])
+    if res.get("missing_job_ids"):
+        # 待ち行列に積むときだけ使う (画面・ログには出さない)。伏せる前の値を別に残す
+        res["_urgent_login_id"] = res.get("login_id", "")
     res["login_id"] = mask_secret(res.get("login_id", "")) if res.get("login_id") else ""
     return res
+
+
+def _raise_if_aw_blocked() -> None:
+    """AirWork の CloudFront が 403 を返した後なら、アクセスせずにこの社を失敗にする。
+
+    失敗の社は台帳で DONE にならず、止めている期限が過ぎた後の回でやり直す。
+    """
+    if aw_pace.is_blocked():
+        until = datetime.fromtimestamp(aw_pace.blocked_until()).strftime("%H:%M")
+        raise RuntimeError(f"AirWork が403を返したため {until} までアクセスを止めています")
+
+
+def _new_aw_client(token: str):
+    """AW 1社分の HubSpot クライアント (社ごとにまとめて読む版。テストで差し替える)。"""
+    return aw_prefetch.PrefetchingHubSpotClient(token)
 
 
 def _process_aw_account_raw(
@@ -399,29 +574,48 @@ def _process_aw_account_raw(
     out_dir: Path, dry_run: bool = True,
     allow_acquire: bool = False,
     known_absent: Optional[set] = None,
+    hold_since: Optional[dict] = None,
 ) -> dict:
     """AW 1アカウントの応募を取得→(案2b求人先行)→登録。複数B系IDは順に試行。
     Returns: {ok, linked, unlinked, no_listing_old, dup, jobs_fetched, error, login_id}
+    hold_since: {求人ID: 待ち始めた時刻 (epoch 秒)}。HubSpot に無い求人への応募は、
+      至急の取得がまだその求人を取りに行っておらず、待ち始めから HOLD_MAX_MIN 分以内なら
+      作らずに待つ (戻り値の held_job_ids)。
     known_absent: 媒体の求人一覧に無かった求人ID (台帳に覚えたもの)。
       自己修復で取りに行かず、その求人への応募は unlinked でなく no_listing_old で数える。
-      渡された set には今回新たに一覧に無かったIDを足して返す。
+      渡された set は書き換えない (社を並列で処理するため)。今回新たに一覧に無かった
+      IDは戻り値の absent_new で返す (呼び出し側が台帳に覚える)。
     ★戻り値の error / login_id は伏せていない。外へ出すのは process_aw_account 経由のみ。"""
     token = os.environ.get("HUBSPOT_ACCESS_TOKEN", "")
     result = {"ok": False, "linked": 0, "unlinked": 0, "no_listing_old": 0, "dup": 0,
               "jobs_fetched": 0, "error": "", "login_id": ""}
-    known = known_absent if known_absent is not None else set()
+    # 社を並列で処理するので、渡された set は書き換えない (手元の写しを使う)。
+    # 今回新たに「一覧に無い」と分かった求人IDは result["absent_new"] で返す。
+    known = set(known_absent or ())
+    result["absent_new"] = []
     last_err = ""
     for bid in b_ids or []:
         if is_blank_cred(bid):
             continue
         try:
-            csv_path = asyncio.run(_fetch_aw_csv(bid, b_pw, out_dir))
+            _t = time.monotonic()
+            with _AW_BROWSER:   # AirWork へのアクセスは 1 社ずつ
+                if not aw_pace.is_blocked():
+                    aw_pace.wait_company_turn(priority=True)   # 社と社の間を空ける (PC 全体)
+                result["aw_wait_sec"] = result.get("aw_wait_sec", 0) + time.monotonic() - _t
+                _t = time.monotonic()
+                try:
+                    _raise_if_aw_blocked()
+                    csv_path = asyncio.run(_fetch_aw_csv(bid, b_pw, out_dir))
+                finally:
+                    result["aw_sec"] = result.get("aw_sec", 0) + time.monotonic() - _t
         except Exception as e:  # noqa: BLE001
             last_err = f"{bid}: {type(e).__name__}: {str(e)[:100]}"
             continue
         rows = ai.load_applicants_csv(str(csv_path))
         # 応募日時(時刻付き)を分析用に記録 (2026-08-05)。本流に影響しない副産物
-        ai.append_apply_time_log(str(csv_path))
+        with _APPLY_LOG_LOCK:
+            ai.append_apply_time_log(str(csv_path))
         if dry_run:
             result.update(ok=True, login_id=bid, linked=0, unlinked=len(rows),
                           csv=csv_path.name, total=len(rows))
@@ -431,10 +625,18 @@ def _process_aw_account_raw(
         # → 今回の応募は即紐付き、過去の取りこぼしは呼出側(run)が直後の relink で救出。
         # 生成待ちが重いので1runの習得社数は呼出側が cap する(allow_acquire)。
         jobs_fetched = 0
+        # ★この社の求人と既存の応募を先にまとめて読む (2026-10-13、aw_prefetch の説明)。
+        #   行ごとの問い合わせを手元で答える。読めなかった分は従来どおり1行ずつ問い合わせる。
+        cli = _new_aw_client(token)
+        job_ids = list({r.media_job_id for r in rows if r.media_job_id})
+        cli.prefetch_listings(job_ids)
+        # allow_acquire は bool か、枠を1つ取れたら True を返す関数 (並列のとき)。
+        # 関数のときは、欠けている求人が実際にあるときだけ枠を取る。
         if allow_acquire:
             try:
-                job_ids = list({r.media_job_id for r in rows if r.media_job_id})
-                missing = _missing_aw_listings(job_ids, token)
+                missing = cli.missing_listings(job_ids)
+                if missing is None:   # まとめて読めなかったときは従来の数え方
+                    missing = _missing_aw_listings(job_ids, token)
                 # ★前回までに「媒体の求人一覧に無い」と確かめた求人IDは取りに行かない
                 #   (2026-10-08)。応募CSVには終わった求人への過去の応募も残るので、
                 #   放っておくと取り込みのたびに同じIDで全件の求人取得 (約8分・
@@ -444,23 +646,70 @@ def _process_aw_account_raw(
                 if known_missing:
                     print(f"  自己修復: {plog.mask_name(company)} 求人の一覧に無いと確認済みの"
                           f"求人ID {len(known_missing)}件は取り直さない", flush=True)
-                if missing:
+                acquire_now = bool(missing) and (allow_acquire() if callable(allow_acquire)
+                                                 else True)
+                if missing and not acquire_now:
+                    # ★2026-10-16: この回で取りに行かない (枠が 0) ときは、無い求人IDを
+                    #   呼び出し側へ返し「すぐ取りに行く」待ち行列に積ませる。以前はここで
+                    #   何も返さず、19:05 の回の求人の無い応募が積まれなかった。
+                    result["missing_job_ids"] = list(missing)
+                    # ★2026-11-12: 求人を待つ判定がこちらの分岐に無く、10/26 以降一度も
+                    #   待たずに求人の無い応募を作っていた (本番は allow_acquire に関数を渡し、
+                    #   枠 JAS_SELFHEAL_MAX_ACQUIRE=0 なので必ずここを通る)。
+                    result["held_job_ids"] = sorted(hold_job_ids(
+                        result["missing_job_ids"], hold_since or {},
+                        aw_urgent_queue.tried_ids(), pending=_urgent_pending_job_ids()))
+                if acquire_now:
                     print(f"  自己修復: {plog.mask_name(company)} 求人LISTING欠落"
                           f"{len(missing)}件 → 習得(mode=full)開始", flush=True)
                     plog.detail("aw_selfheal_acquire", company=company,
                                 missing_job_ids=missing)
                     absent: list = []
-                    jobs_fetched = _ensure_aw_jobs(bid, b_pw, missing, out_dir,
-                                                   absent_out=absent)
+                    lids: dict = {}
+                    _t = time.monotonic()
+                    with _AW_BROWSER:   # AirWork へのアクセスは 1 社ずつ
+                        if not aw_pace.is_blocked():
+                            aw_pace.wait_company_turn(priority=True)
+                        result["aw_wait_sec"] = (result.get("aw_wait_sec", 0)
+                                                 + time.monotonic() - _t)
+                        _t = time.monotonic()
+                        try:
+                            _raise_if_aw_blocked()
+                            jobs_fetched = _ensure_aw_jobs(bid, b_pw, missing, out_dir,
+                                                           absent_out=absent,
+                                                           listing_ids_out=lids,
+                                                           company=company)
+                        finally:
+                            result["selfheal_sec"] = time.monotonic() - _t
                     known.update(absent)
+                    result["absent_new"].extend(absent)
                     result["acquired_job_ids"] = missing  # 過去分救出(ピンポイントrelink)用
-                    time.sleep(15)  # HubSpot search index 反映待ち
+                    # ★作った求人を手元に足す。以前はここで15秒待って Search の
+                    #   反映を待っていた (2026-10-13 廃止)。
+                    cli.add_listings(lids, bid)
             except Exception as e:  # noqa: BLE001
                 print(f"  自己修復失敗(応募は続行・対象外->後続relinkで救出): "
                       f"{type(e).__name__}: {scrub_secrets(str(e), [bid], passwords=[b_pw])[:80]}", flush=True)
+        else:
+            # ★2026-10-16: この回では求人を取りに行かず、HubSpot に無い求人IDを呼び出し側へ返す。
+            #   呼び出し側が「すぐ取りに行く」待ち行列 (fetchers/aw_urgent_queue.py) に積み、
+            #   別のタスクがその社の求人だけを取って紐付け直す (ユーザー指示「未連携なら速攻で」)。
+            try:
+                missing = cli.missing_listings(job_ids)
+                if missing is None:
+                    missing = _missing_aw_listings(job_ids, token)
+                result["missing_job_ids"] = [j for j in missing if j not in known]
+                result["held_job_ids"] = sorted(hold_job_ids(
+                    result["missing_job_ids"], hold_since or {},
+                    aw_urgent_queue.tried_ids(), pending=_urgent_pending_job_ids()))
+            except Exception as e:  # noqa: BLE001 — 数えられなくても応募の取り込みは続ける
+                print(f"  求人の有無を数えられませんでした: {type(e).__name__}", flush=True)
         # 応募import (存在するLISTINGへ紐付け。無ければ対象外)
-        cli = ai.RealHubSpotClient(token)
-        results = ai.run_import(rows, cli, default_login_id=bid)
+        cli.prefetch_appointments(
+            (getattr(rows[0], "media", "") or "AirWork") if rows else "AirWork", job_ids)
+        results = ai.run_import(rows, cli, default_login_id=bid,
+                                hold_job_ids=set(result.get("held_job_ids") or ()))
+        result["hubspot"] = dict(cli.stats)
         from collections import Counter
         st = Counter(r.status for r in results)
         n_err = st.get("error", 0)
@@ -472,7 +721,12 @@ def _process_aw_account_raw(
         #   でも「処理済み」になり、二度と取りに行かなくなる。しかも
         #   error件数はログにもSlackにも出ず、**全滅しても無音**だった。
         #   1件でも成功していれば ok、全部エラーなら ok=False で再試行に回す。
-        ok = (len(results) == 0) or (n_err < len(results))
+        # ★2026-10-13: 1行でもエラーがあれば ok=False にする。
+        #   実例: 専用PCの Wi-Fi が 4分切れた間に 214行中190行がエラーになったが、
+        #   24行成功していたので ok になり、その社の通知は台帳で DONE にされた
+        #   (190行は二度と取りに行かない)。成功した行は次の回で重複として飛ぶので、
+        #   やり直しても二重には作られない。
+        ok = n_err == 0
         # ★紐付け先の無い古い応募を、未紐付けと分けて数える (2026-10-08)。
         #   媒体の求人一覧に無い求人 (= 終わって消えた求人) への応募は、紐付く先が
         #   どこにも無い。実測: 8/1以降に作ったAWの応募で求人に紐付いていない
@@ -486,6 +740,7 @@ def _process_aw_account_raw(
                       unlinked=st.get("unlinked", 0) - n_old,
                       no_listing_old=n_old,
                       dup=st.get("skip_duplicate", 0),
+                      held=st.get("held", 0),
                       error_rows=n_err, total=len(results))
         if n_err:
             result["error"] = (f"{bid}: 取込エラー {n_err}/{len(results)}行")
@@ -684,7 +939,7 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
     # no_auth        : 企業AirWorkのID・PWがシートに無く、ログインしなかった応募
     summary = {"accounts": 0, "done": 0, "failed": 0, "reported": 0,
                "unresolved": 0, "out_of_scope": 0, "linked": 0,
-               "unlinked": 0, "no_listing_old": 0, "no_auth": 0}
+               "unlinked": 0, "no_listing_old": 0, "no_auth": 0, "held": 0}
     try:
         if source == "sheet1":
             # GAS queue座礁の迂回: シート1を直読み(F列マーカーで未処理判定)。
@@ -703,8 +958,11 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                   f"(cutoff={hr_cutoff_iso}, dry_run={dry_run})", flush=True)
             # media_filter を素通し(BOTH=HR+AW を読む)。AWは後段 aw_groups で処理。
             # (旧: BOTHをHRへ潰してAW保留していたが、突合復活に伴い解除 2026-07-22)
-            items = aq.read_new_items_from_sheet1(
-                cutoff_iso=hr_cutoff_iso, media_filter=media_filter)
+            try:
+                items = aq.read_new_items_from_sheet1(
+                    cutoff_iso=hr_cutoff_iso, media_filter=media_filter)
+            finally:
+                _report_sheet1_health(ledger, hr_cutoff_iso, dry_run)
         else:
             print(f"[applicant_sync] queue検知... (dry_run={dry_run})", flush=True)
             items = aq.read_new_items()
@@ -713,10 +971,20 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
         #   FAILED かつ試行上限超過 = 認証欠落/ログイン失敗の恒常エラー。除外しないと
         #   先頭スロットに居座り続け(実測156回リトライ)、後続の正常アカウントが永久に
         #   処理されずAWが詰まる(2026-07-23 発見)。上限超過はSlack報告済=手動対応待ち。
-        def _skip_item(rid: str) -> bool:
+        try:
+            _urgent_waiting = aw_urgent_queue.pending_companies()
+        except Exception:  # noqa: BLE001 — 読めなければ待たずに取り直す
+            _urgent_waiting = set()
+
+        def _skip_item(it) -> bool:
+            rid = it.row_id
             st = ledger.status(rid)
             if st in ("DONE", "SKIP"):
                 return True
+            if st == "WAIT_JOB":
+                # 至急の取得がこの社の求人を取り終えたら (待ち行列から外れたら) 取り直す。
+                # 待ちすぎたら取り直し、process 側が hold から外して求人なしで作る。
+                return not wait_job_due(ledger.data.get(rid) or {}, _urgent_waiting)
             if st == "FAILED" and ledger.attempts(rid) >= MAX_ATTEMPTS:
                 # ★恒久除外にしない (2026-08-07)。
                 #   5分間隔なので3回失敗＝**15分で永久に見放す**設計だった。
@@ -761,7 +1029,7 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                 _st["SKIP"] += 1
             elif _s == "FAILED" and ledger.attempts(_it.row_id) >= MAX_ATTEMPTS:
                 _st["FAILED_OVER"] += 1
-        items = [it for it in items if not _skip_item(it.row_id)]
+        items = [it for it in items if not _skip_item(it)]
         print(f"[applicant_sync] 台帳による除外: {_before}件 → {len(items)}件 "
               f"(DONE={_st['DONE']} SKIP={_st['SKIP']} "
               f"FAILED上限超={_st['FAILED_OVER']}) / 台帳の総記録数="
@@ -796,12 +1064,39 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
             plog.detail("out_of_scope_media", n=len(out_of_scope),
                         companies=media_names[:50])
         if need_action:
-            samp = ", ".join(f"{u.company[:14]}({u.login_id[:20]})"
-                             for u in need_action[:5])
-            slack_notify(dry_run=dry_run, message=
-                f"⚠️ 応募連携: アカウント特定不可 {len(need_action)}件\n"
-                f"顧客管理シートに会社名の登録が無い可能性があります。\n"
-                f"例: {samp}")
+            # ★社ごとにまとめ、理由を書き、同じ社は1日1回だけ送る (2026-10-16)。
+            #   以前は 5分ごとの回のたびに同じ内容を送り、同じ社を通知の数だけ並べ、
+            #   「会社名の登録が無い可能性」としか書かなかった (何を直せばよいか不明)。
+            by_co: dict = {}
+            for u in need_action:
+                k = (u.media, u.company, _norm_mail(u.login_id))
+                by_co.setdefault(k, []).append(u)
+            today = datetime.now().strftime("%Y-%m-%d")
+            lines = []
+            u_rows: list = []
+            for (media, comp, _m), us in by_co.items():
+                nk = company_key(f"{media}|{comp}|{_m}")
+                if ledger.meta("unresolved_notified", nk).get("day") == today:
+                    continue
+                ledger.set_meta("unresolved_notified", nk, day=today)
+                try:
+                    why = resolver.explain(us[0])
+                except Exception as e:  # noqa: BLE001 — 理由が取れなくても通知は送る
+                    why = f"理由を判定できませんでした ({type(e).__name__})"
+                media_ja = 'エアワーク' if media == 'AW' else 'HRハッカー' if media == 'HR' else media
+                lines.append(f"・{comp[:24]} ({media_ja}・応募{len(us)}件): {why}")
+                for u in us:
+                    u_rows.append(report_sheet.row(
+                        "応募の会社を特定できない", "NG", comp,
+                        f"{media_ja} シート1 {u.sheet_row}行目" if u.sheet_row else media_ja,
+                        why, "顧客管理シートを直すと、次の回から取り込みます"))
+            if lines:
+                slack_notify(dry_run=dry_run, message=
+                    f"⚠️ 応募連携: 応募の会社を顧客管理シートで特定できません ({len(lines)}社)\n"
+                    + "\n".join(lines[:15])
+                    + (f"\n…ほか{len(lines) - 15}社" if len(lines) > 15 else "")
+                    + "\n→ 取り込みはされていません。シートを直すと次の回から取り込みます。"
+                      "同じ社のこの通知は1日1回です", rows=u_rows)
 
         # ---- HR: 1マスターで日付範囲一括 (リクロジアドレスで100%突合) ----
         hr_items = grouped.get("HR::master", [])
@@ -862,10 +1157,13 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                 for it in hr_items:
                     atts = ledger.bump(it.row_id, res["error"])
                 summary["failed"] += len(hr_items)
-                if atts >= MAX_ATTEMPTS:
+                if atts >= MAX_ATTEMPTS and _first_report_today(ledger, "hr_fail_notified", "master"):
                     summary["reported"] += 1
-                    slack_notify(dry_run=dry_run, message=
-                        f"⚠️ HR応募登録失敗: 理由={res['error']} / {atts}回 / 要確認")
+                    cause, action = alert_text.classify_hr_error(res["error"])
+                    slack_notify(dry_run=dry_run, message=alert_text.hr_failure_message(
+                        res["error"], atts), rows=[report_sheet.row(
+                            "HRハッカーの取り込み失敗", "NG", "", f"応募 {len(hr_items)}件",
+                            f"{cause} ({atts}回目)", action)])
                 print(f"  {'❌' if atts >= MAX_ATTEMPTS else '⏳'} HR: "
                       f"{res['error']} ({atts}/{MAX_ATTEMPTS}回)", flush=True)
 
@@ -915,7 +1213,13 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                         f"⚠️ 応募取り込み: {company} の企業AirWorkのIDかPWが"
                         f"顧客管理シートに入っていません (応募{len(group)}件)\n"
                         f"→ シートに入れると、次の回から自動で取り込みます。"
-                        f"入るまでこの社はログインせず、この通知も繰り返しません")
+                        f"入るまでこの社はログインせず、この通知も繰り返しません",
+                        rows=[report_sheet.row(
+                            "企業AirWorkのIDかPWが無い", "NG", company,
+                            f"シート1 {it.sheet_row}行目" if it.sheet_row else "",
+                            "顧客管理シートに企業AirWorkのIDかPWが入っていません",
+                            "顧客管理シートに入れると、次の回から取り込みます")
+                            for it in group])
                     print(f"  ❌ {plog.mask_name(company)}: 認証なし (応募{len(group)}件・"
                           f"ログインせず→Slack報告)", flush=True)
                     plog.detail("aw_no_auth", company=company, applicants=len(group))
@@ -929,7 +1233,7 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
         n_failed_before = sum(
             1 for k, _a in runnable
             if ledger.meta("aw_fail", company_key(k[len("AW::"):])).get("failed"))
-        # BAN対策: 1runのAWアカウント数を上限でcap(一斉ログイン回避)。
+        # 1runのAWアカウント数の上限 (MAX_AW_ACCOUNTS_PER_RUN、AW_PARALLEL 並列で処理)
         cap = limit_accounts if limit_accounts else MAX_AW_ACCOUNTS_PER_RUN
         keys = runnable[:cap]
         if n_noauth_co:
@@ -937,41 +1241,108 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                   f"ログインせず枠も使わない", flush=True)
         if len(runnable) > len(keys) or n_failed_before:
             print(f"[applicant_sync] AW {len(runnable)}社中 今回{len(keys)}社処理 "
-                  f"(残{len(runnable)-len(keys)}社は次サイクル / BAN対策の分散。"
+                  f"(残{len(runnable)-len(keys)}社は次サイクル。"
                   f"前回失敗した{n_failed_before}社は後ろへ)", flush=True)
         # 自己修復の1run習得budget: 求人習得(mode=full)は生成待ちを内包し重いため
         # 少数に cap。溢れた社は次サイクル(5分毎)で自動的に習得される。
-        acquire_budget = int(os.environ.get("JAS_SELFHEAL_MAX_ACQUIRE", "2"))
-        acquired_total = 0
+        # ★2026-10-13 既定を 0 (応募の回では求人を取りに行かない) に変更 (ユーザー決定):
+        #   「応募が来た案件を速攻で HubSpot に連携するのがスピードが必要。求人は
+        #    1日1〜3回ゆっくり更新して差異を分析すればよい」。
+        #   実測: 応募の回の中の求人取得は 1社で約10分 (栗山***、求人37件)。その間
+        #   AirWork へのアクセスの順番を握るため、他社の応募の取り込みが止まる。
+        #   求人の無い応募は従来どおり「対象外」で先に登録し、求人の巡回 (1日3回) で
+        #   求人が入った後、HR の回 (5分ごと) の relink で紐付く。
+        acquire_budget = int(os.environ.get("JAS_SELFHEAL_MAX_ACQUIRE", "0"))
         acquired_job_ids: list = []
         # 媒体の求人一覧に無かった求人ID (台帳に覚えている分 + この回に見つけた分)
         known_absent = ledger.meta_names("aw_absent_job")
         absent_before = set(known_absent)
-        for key, acc in keys:
+        # ★社を並列で処理する (2026-10-13、AW_PARALLEL)。台帳・集計・表示は
+        #   このスレッド (結果を受け取る側) だけが触る。各社の処理は自分の結果を返すだけ。
+        #   自己修復の枠は、欠けている求人を実際に取りに行く社が取る (取った時点で数える)。
+        _acq_lock = threading.Lock()
+        _acq = {"n": 0}
+
+        def _claim_acquire() -> bool:
+            with _acq_lock:
+                if _acq["n"] >= acquire_budget:
+                    return False
+                _acq["n"] += 1
+                return True
+
+        absent_snapshot = frozenset(known_absent)
+        hold_snapshot = {j: float(ledger.meta("aw_hold_job", j).get("since") or 0)
+                         for j in ledger.meta_names("aw_hold_job")}
+
+        def _work(company, acc):
+            t0 = time.monotonic()
+            r = process_aw_account(
+                company, acc.b_ids, acc.b_pw, out_dir, dry_run,
+                allow_acquire=(_claim_acquire if not dry_run else False),
+                known_absent=absent_snapshot, hold_since=hold_snapshot)
+            r["elapsed"] = time.monotonic() - t0
+            return r
+
+        t_all = time.monotonic()
+        pool = ThreadPoolExecutor(max_workers=min(AW_PARALLEL, max(1, len(keys))),
+                                  thread_name_prefix="aw")
+        futs = {pool.submit(_work, key[len("AW::"):], acc): (key, acc)
+                for key, acc in keys}
+        for fut in as_completed(futs):
+            key, acc = futs[fut]
             group = aw_groups[key]
             company = key[len("AW::"):]
             ck = company_key(company)
             summary["accounts"] += 1
-            res = process_aw_account(
-                company, acc.b_ids, acc.b_pw, out_dir, dry_run,
-                allow_acquire=(not dry_run and acquired_total < acquire_budget),
-                known_absent=known_absent)
+            try:
+                res = fut.result()
+            except Exception as e:  # noqa: BLE001 — 1社の予期しない例外で他社を止めない
+                res = {"ok": False, "error": scrub_secrets(
+                    f"{type(e).__name__}: {str(e)[:100]}", list(acc.b_ids or []),
+                    passwords=[acc.b_pw]), "login_id": "", "elapsed": 0.0}
+            known_absent.update(res.get("absent_new") or [])
             if res.get("jobs_fetched"):
-                acquired_total += 1
                 acquired_job_ids.extend(res.get("acquired_job_ids") or [])
             if res["ok"]:
                 if ledger.meta("aw_fail", ck).get("failed"):
                     ledger.set_meta("aw_fail", ck, failed=False)
-                for it in group:
-                    ledger.mark(it.row_id, "DONE")
-                summary["done"] += len(group)
+                held = res.get("held", 0)
+                if held and not dry_run:
+                    now_ts = time.time()
+                    for j in res.get("held_job_ids") or []:
+                        if not ledger.meta("aw_hold_job", j).get("since"):
+                            ledger.set_meta("aw_hold_job", j, since=now_ts)
+                    for it in group:
+                        ledger.mark_wait(it.row_id, company,
+                                         f"求人がHubSpotに無い応募{held}件: 求人の取得待ち")
+                    summary["held"] += held
+                    print(f"  ⏸ {plog.mask_name(company)}: 求人が HubSpot にまだ無い応募 {held}件は"
+                          f"作らずに、求人の取得を待ちます (最長 {HOLD_MAX_MIN:.0f}分)", flush=True)
+                else:
+                    for it in group:
+                        ledger.mark(it.row_id, "DONE")
+                    summary["done"] += len(group)
                 summary["linked"] += res.get("linked", 0)
                 summary["unlinked"] += res.get("unlinked", 0)
                 summary["no_listing_old"] += res.get("no_listing_old", 0)
                 print(f"  ✅ {plog.mask_name(company)}: 応募{len(group)}件 "
                       f"linked={res.get('linked')} unlinked={res.get('unlinked')} "
                       f"一覧に無い求人への古い応募={res.get('no_listing_old', 0)} "
-                      f"dup={res.get('dup')} 求人fetch={res.get('jobs_fetched')} (login={res.get('login_id')})", flush=True)
+                      f"dup={res.get('dup')} 求人fetch={res.get('jobs_fetched')} (login={res.get('login_id')}) "
+                      f"所要{res.get('elapsed', 0):.0f}秒 (AirWork {res.get('aw_sec', 0):.0f}秒"
+                      f" / 求人取得 {res.get('selfheal_sec', 0):.0f}秒"
+                      f" / 順番待ち {res.get('aw_wait_sec', 0):.0f}秒)"
+                      f" HubSpot={res.get('hubspot', {})}", flush=True)
+                miss = res.get("missing_job_ids") or []
+                if miss and not dry_run:
+                    try:
+                        queued = aw_urgent_queue.add(res.get("_urgent_login_id") or "", company, miss)
+                    except Exception as e:  # noqa: BLE001
+                        queued = []
+                        print(f"  ⚠️ すぐ取りに行く待ち行列に積めません: {type(e).__name__}", flush=True)
+                    if queued:
+                        print(f"  → {plog.mask_name(company)}: HubSpot に無い求人 {len(queued)}件。"
+                              f"求人をすぐ取りに行く待ち行列に積みました", flush=True)
                 plog.detail("aw_account_ok", company=company, applicants=len(group),
                             linked=res.get("linked"), unlinked=res.get("unlinked"),
                             no_listing_old=res.get("no_listing_old", 0),
@@ -984,17 +1355,38 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                     atts = ledger.bump(it.row_id, res["error"])
                 summary["failed"] += len(group)
                 if atts >= MAX_ATTEMPTS:
-                    summary["reported"] += 1
-                    slack_notify(dry_run=dry_run, message=
-                        f"⚠️ 応募登録失敗: {company} / 理由={res['error']} / "
-                        f"{atts}回試行済 / 要手動確認")
+                    sent = _first_report_today(ledger, "aw_fail_notified", ck)
+                    if sent:
+                        summary["reported"] += 1
+                        cause, action = alert_text.classify_aw_error(
+                            res["error"], blocked_403=aw_pace.is_blocked())
+                        slack_notify(dry_run=dry_run, message=alert_text.aw_failure_message(
+                            company, res["error"], atts, blocked_403=aw_pace.is_blocked()),
+                            rows=[report_sheet.row(
+                                "エアワークの応募の取り込み失敗", "NG", company,
+                                f"シート1 {it.sheet_row}行目" if it.sheet_row else "",
+                                f"{cause} ({atts}回目)", action) for it in group])
                     print(f"  ❌ {plog.mask_name(company)}: {plog.redact(res['error'])} "
-                          f"({atts}回→Slack報告)", flush=True)
+                          f"({atts}回→{'Slack報告' if sent else 'Slack報告は本日済み'})", flush=True)
                 else:
                     print(f"  ⏳ {plog.mask_name(company)}: {plog.redact(res['error'])} "
                           f"({atts}/{MAX_ATTEMPTS}回, 次サイクル再試行)", flush=True)
                 plog.detail("aw_account_failed", company=company, error=res["error"],
                             attempts=atts)
+        pool.shutdown(wait=True)
+        if keys:
+            try:
+                from scripts.job_application_sync.fetchers import aw_pace as _pace
+                pace = dict(_pace.stats)
+                print("[applicant_sync] AirWork 側のリクエスト内訳: "
+                      + json.dumps(dict(sorted(_pace.by_kind.items(),
+                                               key=lambda x: -x[1])), ensure_ascii=False),
+                      flush=True)
+            except Exception:  # noqa: BLE001
+                pace = {}
+            print(f"[applicant_sync] AW {len(keys)}社を{min(AW_PARALLEL, len(keys))}並列で"
+                  f" {time.monotonic() - t_all:.0f}秒 (AirWorkへの同時アクセス"
+                  f"{AW_BROWSER_PARALLEL}社まで / リクエスト={pace})", flush=True)
         # 自己修復の仕上げ: 今回求人を習得した場合、過去に取りこぼした(対象外)応募を
         # 習得した求人IDに絞ったピンポイントrelinkで即救出する。全走査+sortは
         # HubSpot検索のページング途切れで取りこぼすため、IDで直接引く(確実・軽量)。
@@ -1034,7 +1426,13 @@ def run(dry_run: bool = True, limit_accounts: Optional[int] = None,
                 slack_notify(dry_run=dry_run, message=
                     f"⚠️ 顧客シート転記: 失敗{cs['fail']}社 "
                     f"(成功{cs['ok']}社/追記{cs['wrote']}行) "
-                    f"{'; '.join(cs['errors'][:3])}")
+                    f"{'; '.join(cs['errors'][:3])}",
+                    rows=[report_sheet.row("顧客シート転記の失敗", "NG", "",
+                                           f"シート {e.split(':', 1)[0]}",
+                                           e.split(':', 1)[-1].strip(),
+                                           "シートの共有 (サービスアカウントの編集権限) と"
+                                           "タブ名を確認してください")
+                          for e in cs["errors"]])
         except Exception as e:  # noqa: BLE001
             print(f"[customer_sheet_sync] 全体失敗(本線には影響なし): "
                   f"{type(e).__name__}: {str(e)[:100]}", flush=True)
@@ -1141,7 +1539,7 @@ def relink(dry_run: bool = False, limit: int = 1000,
         # (a) oubokyuujinmemo に求人IDを持つ対象外 (IN でバッチ検索)
         for i in range(0, len(ids), 50):
             chunk = ids[i:i + 50]
-            r = requests.post(
+            r = _http.post(
                 "https://api.hubapi.com/crm/v3/objects/0-421/search",
                 headers=H, json={"filterGroups": [{"filters": [
                     {"propertyName": "kokyakushiitotenkijoukyou",
@@ -1151,10 +1549,9 @@ def relink(dry_run: bool = False, limit: int = 1000,
                     "properties": _PROPS, "limit": 200}, timeout=30).json()
             for o in r.get("results", []):
                 _collect(o)
-            time.sleep(0.2)
         # (b) 旧backlog(oubokyuujinmemo空, bikou_hiaringuにID記載)はトークン検索で補完
         for jid in ids:
-            r = requests.post(
+            r = _http.post(
                 "https://api.hubapi.com/crm/v3/objects/0-421/search",
                 headers=H, json={"filterGroups": [{"filters": [
                     {"propertyName": "kokyakushiitotenkijoukyou",
@@ -1166,7 +1563,6 @@ def relink(dry_run: bool = False, limit: int = 1000,
                     "properties": _PROPS, "limit": 100}, timeout=30).json()
             for o in r.get("results", []):
                 _collect(o)
-            time.sleep(0.2)
     else:
         after = None
         while checked < limit:
@@ -1181,7 +1577,7 @@ def relink(dry_run: bool = False, limit: int = 1000,
                 "properties": _PROPS, "limit": 100}
             if after:
                 body["after"] = after
-            r = requests.post(
+            r = _http.post(
                 "https://api.hubapi.com/crm/v3/objects/0-421/search",
                 headers=H, json=body, timeout=30).json()
             for o in r.get("results", []):
@@ -1197,7 +1593,7 @@ def relink(dry_run: bool = False, limit: int = 1000,
         ids = sorted(set(job_ids))
         for i in range(0, len(ids), 100):
             chunk = ids[i:i + 100]
-            r = requests.post(
+            r = _http.post(
                 "https://api.hubapi.com/crm/v3/objects/0-420/search",
                 headers=H, json={"filterGroups": [{"filters": [
                     {"propertyName": prop, "operator": "IN", "values": chunk}]}],
@@ -1212,7 +1608,6 @@ def relink(dry_run: bool = False, limit: int = 1000,
                 m[v] = None if v in m else (
                     o["id"], p.get("ichijitaiounoumu_deforuto"),
                     p.get("hubspot_owner_id"))  # 2件目=曖昧
-            time.sleep(0.1)
         return m
     maps = {prop: _listing_map([j for _, j, pr, _d, _m in targets if pr == prop], prop)
             for prop in sorted({pr for _, _j, pr, _d, _m in targets})}
@@ -1228,7 +1623,7 @@ def relink(dry_run: bool = False, limit: int = 1000,
         if hit is None:            # 曖昧(複数LISTING)は§24で紐付けない
             ambiguous += 1
             continue
-        lid, ichijitaiou, l_owner = hit
+        lid, ichijitaiou, _l_owner = hit
         if not dry_run:
             cli.associate_appointment_to_listing(appt_id, lid)
             props = {"kokyakushiitotenkijoukyou": "未転記"}
@@ -1239,10 +1634,10 @@ def relink(dry_run: bool = False, limit: int = 1000,
             #   入った過去分が大量に含まれる。ここを塞がないと、求人を習得した
             #   瞬間に何ヶ月も前の応募が「必要」でBPOの未対応キューへ流れ込む。
             ai.strip_ichijitaiou_if_stale(props, apply_date)
-            # 担当者: HR は取引のコンサル担当 (作成時と同じ applicant_owner_id、
-            # 2026-11-12)。他媒体は従来どおり求人から継承
-            own = (ai.applicant_owner_id(cli, lid, media) if media == ai.HR_MEDIA
-                   else l_owner)
+            # 担当者: 作成時と同じ applicant_owner_id (2026-11-12)。HR は取引のコンサル担当、
+            # AirWork は取引の担当者。他媒体は従来どおり求人から継承
+            own = (ai.applicant_owner_id(cli, lid, media)
+                   if media in (ai.HR_MEDIA, ai.AW_MEDIA) else _l_owner)
             if own:
                 props["hubspot_owner_id"] = own
             # 応募先求人情報11項目も引き継ぐ (AWのlogin_idは対象外appt側に無いため
@@ -1251,7 +1646,7 @@ def relink(dry_run: bool = False, limit: int = 1000,
                 props.update(cli.get_oubosaki_props(lid, media, "", jid))
             except Exception:  # noqa: BLE001
                 pass
-            requests.patch(
+            _http.patch(
                 f"https://api.hubapi.com/crm/v3/objects/0-421/{appt_id}",
                 headers=H, json={"properties": props}, timeout=20)
             # ②求人のピン留め暗黙知Noteを応募へ複製 (一次対応コーラー用, best-effort)
@@ -1274,7 +1669,8 @@ PROPAGATE_DAYS = int(os.environ.get("JAS_PROPAGATE_DAYS", "14"))
 PROPAGATE_LIMIT = int(os.environ.get("JAS_PROPAGATE_LIMIT", "300"))
 
 
-def _propagate_props(appt: dict, listings: list) -> dict:
+def _propagate_props(appt: dict, listings: list, deal_owner: Optional[str] = None,
+                     listing_fallback: bool = False) -> dict:
     """応募へ書き込むべき継承項目だけを返す純関数（テスト対象）。
 
     不変条件:
@@ -1290,9 +1686,13 @@ def _propagate_props(appt: dict, listings: list) -> dict:
             props["ichijitaiounoumu"] = v
             ai.strip_ichijitaiou_if_stale(
                 props, str(appt.get("yingmuri") or "")[:10])
+    # 担当者は呼び出し側が取引から読んで渡す (2026-11-12 ユーザー指示)。
+    # listing_fallback=True (HR・他媒体) なら、決まらないとき従来どおり求人の Owner
     if not (appt.get("hubspot_owner_id") or "").strip():
-        w = next((x.get("hubspot_owner_id") for x in listings
-                  if (x.get("hubspot_owner_id") or "").strip()), None)
+        w = deal_owner
+        if not w and listing_fallback:
+            w = next((x.get("hubspot_owner_id") for x in listings
+                      if (x.get("hubspot_owner_id") or "").strip()), None)
         if w:
             props["hubspot_owner_id"] = w
     return props
@@ -1367,24 +1767,26 @@ def propagate_from_listing(dry_run: bool = False, days: int = 0,
                    "inputs": [{"id": x} for x in lids[i:i + 100]]})
         for res in d.get("results", []):
             lp[str(res["id"])] = res.get("properties", {})
-    # 3) 空いている項目だけ埋める
+    # 3) 空いている項目だけ埋める。担当者は作成時と同じ applicant_owner_id
+    #    (HR は取引のコンサル担当で求人が1件に決まるときだけ、AirWork は取引の担当者)
+    cli = ai.RealHubSpotClient(token)
     n_i = n_o = 0
-    cli = None
     for o in targets:
         p = o.get("properties") or {}
-        L = [lp.get(x, {}) for x in (assoc.get(o["id"]) or [])]
-        props = _propagate_props(p, L)
+        my_lids = assoc.get(o["id"]) or []
+        L = [lp.get(x, {}) for x in my_lids]
+        media = p.get("oubobaitaimei") or ""
+        d_owner = None
+        if not (p.get("hubspot_owner_id") or "").strip():
+            if media == ai.AW_MEDIA:
+                d_owner = next((w for w in (cli.get_deal_owner(x, media, "") for x in my_lids)
+                                if w), None)
+            elif media == ai.HR_MEDIA and len(my_lids) == 1:
+                d_owner = ai.applicant_owner_id(cli, my_lids[0], media)
+        props = _propagate_props(p, L, d_owner,
+                                 listing_fallback=(media != ai.AW_MEDIA))
         if not props:
             continue
-        # 担当者: HR は取引のコンサル担当 (作成時と同じ applicant_owner_id、2026-11-12)。
-        # 求人が1件に決まるときだけ。決まらなければ従来どおり求人の Owner
-        own_l = assoc.get(o["id"]) or []
-        if ("hubspot_owner_id" in props and p.get("oubobaitaimei") == ai.HR_MEDIA
-                and len(own_l) == 1):
-            cli = cli or ai.RealHubSpotClient(token)
-            own = ai.applicant_owner_id(cli, own_l[0], ai.HR_MEDIA)
-            if own:
-                props["hubspot_owner_id"] = own
         if "ichijitaiounoumu" in props:
             n_i += 1
         if "hubspot_owner_id" in props:
@@ -1421,7 +1823,14 @@ def reconcile(dry_run: bool = False) -> dict:
     if stuck_failed or len(pending) > 200:
         slack_notify(
             f"🔎 照合スイープ: 要確認 — リトライ上限失敗={len(stuck_failed)}件 / "
-            f"未処理NEW滞留={len(pending)}件 (放置ゼロ点検)", dry_run)
+            f"未処理NEW滞留={len(pending)}件 (放置ゼロ点検)", dry_run,
+            rows=[report_sheet.row(
+                "照合スイープ", "NG", "", f"台帳 {rid[:16]}",
+                f"{ledger.data[rid].get('attempts', 0)}回失敗 "
+                f"(最後 {str(ledger.data[rid].get('updated', ''))[:16]}): "
+                f"{ledger.data[rid].get('last_error', '')}",
+                "理由を見て直すか、直せない応募なら台帳から外してください")
+                for rid in stuck_failed])
     print(f"[reconcile] {report}", flush=True)
     return report
 

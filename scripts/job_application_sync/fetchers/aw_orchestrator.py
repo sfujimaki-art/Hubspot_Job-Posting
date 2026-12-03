@@ -32,8 +32,9 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -48,6 +49,8 @@ if str(_REPO) not in sys.path:
 
 # 並列ジョブの依存 (別タスクで実装される / orchestrator 自体は import に依存しない)
 from scripts.job_application_sync import private_log as plog  # noqa: E402
+from scripts.job_application_sync import alert_text  # noqa: E402
+from scripts.job_application_sync import report_sheet  # noqa: E402
 from scripts.job_application_sync.fetchers.account_loader import (  # type: ignore  # noqa: E402
     iter_aw_accounts,
     resolve_accounts_for_mails,
@@ -65,6 +68,10 @@ from scripts.job_application_sync.fetchers.account_loader import (  # type: igno
 
 # A-2 を関数呼出で再利用
 from scripts.job_application_sync import airwork_import as awi  # noqa: E402
+from scripts.job_application_sync import aw_listing_images as _images  # noqa: E402
+from scripts.job_application_sync import aw_applicant_check as _appcheck  # noqa: E402
+from scripts.job_application_sync.fetchers import aw_pace as _aw_pace  # noqa: E402
+from scripts.job_application_sync.fetchers import aw_urgent_queue as _urgent  # noqa: E402
 
 
 
@@ -203,6 +210,138 @@ def _rotate_slice(accounts: list, limit: int, out_dir: Path, key: str) -> list:
     return sliced
 
 
+LAST_OK_PATH = STATE_DIR / "aw_crawl_last_ok.json"
+
+
+def _load_last_ok(path: Path = None) -> dict:
+    """login_id → 最後に求人を取れた時刻 (epoch 秒)。無ければ空。"""
+    p = path or LAST_OK_PATH
+    try:
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _record_last_ok(login_id: str, when: float = None, path: Path = None) -> None:
+    """取れた社の時刻を記録する。社ごとに書くので、途中で止まっても続きから回れる。
+
+    巡回と「すぐ取りに行く」処理の両方が書くので、毎回読み直してから1社分だけ足す。
+    """
+    p = path or LAST_OK_PATH
+    try:
+        data = _load_last_ok(p)
+        data[login_id] = float(when if when is not None else time.time())
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ★ID/PW 誤り・規約の再同意で止まった社の時刻 (2026-10-19)。同じ夜の 2・3 回目は
+#   回し直さない。人が直すまで結果は変わらず、誤った PW のログインを一晩に何度も
+#   繰り返すだけになるため (毎晩 36 社)。次の夜はまた 1 回試す。
+LOGIN_STOP_PATH = STATE_DIR / "aw_crawl_login_stop.json"
+
+
+def _is_login_stop(error: str) -> bool:
+    e = str(error or "")
+    # ★2026-10-23 (ユーザー暫定OK): 45 秒待っても /interaction (アカウント登録・ログイン選択、
+    #   「現在ご利用いただけません」) から進まなかった社も、その夜は試し直さない。
+    return ("login_failed=true" in e or "usage_re_agreement" in e
+            or ("/interaction" in e and "遷移せず" in e))
+
+
+def _urgent_ok_job_ids(results: list, urgent_job_ids: dict) -> dict:
+    """至急の取得で取れた社の {login_id: [求人ID]}。"""
+    out = {}
+    for r in results:
+        lid = r.get("login_id", "")
+        if r.get("status") == "ok" and urgent_job_ids.get(lid):
+            out[lid] = list(dict.fromkeys(str(j) for j in urgent_job_ids[lid] if j))
+    return out
+
+
+def _deal_link_urgent(results: list, urgent_job_ids: dict) -> dict:
+    """至急の取得で入った求人を、その場で取引に紐付け、担当者と一次対応をそろえる (2026-10-27)。
+
+    ★ユーザー指示 (2026-10-27「つける」): これまで取引・担当者・一次対応は夜 1:40 の
+      deal_hygiene (Actions) だけが付けていた。応募の担当者は応募を作る・紐付ける瞬間に
+      求人から写すだけなので、新しい求人への応募は担当者が空のまま残っていた
+      (10/15〜22 の 40 件中 19 件)。夜と同じ処理 (sync_deal_association / sync_ichijitaiou) を、
+      その求人だけに対して走らせる。失敗しても夜の処理が後で拾う。
+    """
+    by_login = _urgent_ok_job_ids(results, urgent_job_ids)
+    if not by_login:
+        return {}
+    try:
+        from scripts.job_application_sync import sync_deal_association as _sda
+        from scripts.job_application_sync import sync_ichijitaiou as _si
+        from scripts.job_application_sync.hs_paging import search_all_by_id
+        props = list(dict.fromkeys(_sda.LISTING_PROPS + _si.LISTING_PROPS))
+        listings = []
+        for login, ids in by_login.items():
+            for i in range(0, len(ids), 100):
+                listings += search_all_by_id("0-420", props, [
+                    {"propertyName": "id_airwork", "operator": "IN", "values": ids[i:i + 100]},
+                    {"propertyName": "airwork_account_login_id", "operator": "EQ", "value": login}])
+        if not listings:
+            print("[orchestrate] 至急の取得の後の取引の紐付け: 対象の求人なし", flush=True)
+            return {}
+        a = _sda.run(dry_run=False, listings=listings)
+        # 担当者・一次対応は書いた後の値で判断させるため、読み直さずに同じ求人で回す
+        b = _si.run(dry_run=False, listings=listings)
+        print(f"[orchestrate] 至急の取得の後の取引の紐付け: 求人 {len(listings)}件 → "
+              f"紐付け {a.get('associations', 0)}本 / 担当者 {a.get('owner_set', 0)}件 / "
+              f"一次対応 {b.get('applied', 0)}件", flush=True)
+        return {"listings": len(listings), "assoc": a, "ichiji": b}
+    except (Exception, SystemExit) as e:  # noqa: BLE001  hs_paging・owners の異常は SystemExit で来る
+        print(f"[orchestrate] 至急の取得の後の取引の紐付けに失敗 (夜の処理で拾う): "
+              f"{type(e).__name__}", flush=True)
+        return {}
+
+
+def _relink_urgent(results: list, urgent_job_ids: dict) -> dict:
+    """至急の取得で求人が取れた社について、その応募の求人IDだけ紐付け直す (2026-10-23)。
+
+    ★ユーザー指示 (2026-10-23「する」): これまでは求人が入っても、紐付くのは次の
+      応募の取り込みの回 (Actions の HR の回、5分ごと) の relink 任せだった。その relink は
+      対象外の応募を全部見て回るので、件数が多いとページの途中で止まり取りこぼす。
+      至急の取得は応募の求人IDが分かっているので、そのIDだけで引き直す (applicant_sync.relink の
+      target_job_ids。応募の取り込みの自己修復と同じ経路)。失敗しても通常の relink が後で拾う。
+    """
+    ids = []
+    for r in results:
+        if r.get("status") == "ok":
+            ids += urgent_job_ids.get(r.get("login_id", ""), [])
+    ids = list(dict.fromkeys(str(j) for j in ids if j))
+    if not ids:
+        return {}
+    try:
+        from scripts.job_application_sync import applicant_sync as _aps  # 循環 import を避ける
+        res = _aps.relink(dry_run=False, target_job_ids=ids)
+        print(f"[orchestrate] 至急の取得の後の紐付け直し: 求人ID {len(ids)}件 → "
+              f"紐付け {res.get('relinked', 0)}件 / まだ求人なし {res.get('still_unlinked', 0)}件",
+              flush=True)
+        return res
+    except Exception as e:  # noqa: BLE001  例外文に ID が入りうるので型名だけ
+        print(f"[orchestrate] 至急の取得の後の紐付け直しに失敗 (次の relink で拾う): "
+              f"{type(e).__name__}", flush=True)
+        return {}
+
+
+def _order_stale_first(accounts: list, last_ok: dict) -> list:
+    """最後に取れたのが古い社から並べる (一度も取れていない社が先頭)。同じなら元の順。
+
+    ★2026-10-16 (ユーザー承認 A): 以前は「何社目まで進んだか」の番号で回していた。
+      対象の社の一覧は回ごとに変わる (新しい応募・受注で増減し、順番も詰め直される) ので、
+      番号がずれて同じ社を何度も取っていた (10/14〜15 の6回・のべ60社で、別々の社は31社)。
+      最後に取れた時刻で並べれば、一覧が変わっても取れていない社から順に回る。
+    """
+    return sorted(accounts, key=lambda a: last_ok.get(a.get("login_id", ""), 0.0))
+
+
 def _classify_error(err: str) -> str:
     """NG理由を住み分け用に分類 (login失敗/生成/その他)."""
     e = (err or "").lower()
@@ -214,6 +353,124 @@ def _classify_error(err: str) -> str:
     if any(k in e for k in ["not_ready", "生成", "timeout", "タイムアウト"]):
         return "generation"
     return "other"
+
+
+_IMAGE_REASON = {
+    "public_page_unavailable": ("公開ページが開けない",
+                                "エアワークで公開を終えた求人なら対応不要"),
+    "gallery_layout_unrecognized": ("公開ページの画像の並び方を読み取れない",
+                                    "対応不要 (読み取り側の改善で対応)"),
+}
+
+
+def _report_rows(results: list, notice: str) -> list:
+    """Slack の通知に添える対象一覧 (report_sheet の行)。エラーを先に並べる。
+
+    ログイン ID は伏せる (_mask)。例外文はログイン ID とメールを伏せてから書く。
+    """
+    errs, notes = [], []
+    for r in results:
+        company = r.get("company", "") or ""
+        lid = r.get("login_id", "") or ""
+        target = f"ログインID {_mask(lid)}" if lid else ""
+        st = r.get("status")
+        if st == "error":
+            cause, action = alert_text.classify_aw_error(r.get("error", ""))
+            if cause.startswith("原因を分類できません"):
+                cause = plog.redact(r.get("error", ""), [lid])[:300]
+            errs.append(report_sheet.row(notice, "NG", company, target, cause, action))
+            continue
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        hs_ng = {k: int(res.get(k) or 0) for k in ("creates_ng", "updates_ng", "ends_ng")}
+        if any(hs_ng.values()):
+            errs.append(report_sheet.row(
+                notice, "NG", company, target,
+                f"HubSpot への書き込みの失敗: 作成 {hs_ng['creates_ng']} / "
+                f"更新 {hs_ng['updates_ng']} / 公開終了 {hs_ng['ends_ng']}",
+                "非公開ログ (実行ログ) の airwork_import_*_errors を確認してください"))
+        cap = int(res.get("ends_skipped_cap") or 0)
+        conf = res.get("end_confirm") if isinstance(res.get("end_confirm"), dict) else {}
+        if cap:
+            # ★2026-10-23 (案A): 公開ページで 2 回 (次の夜) 確かめた求人だけ公開終了にする。
+            if conf.get("error") or (conf and not conf.get("net_ok")):
+                why = ("公開ページの確認に失敗" if conf.get("error")
+                       else "ほかの公開ページも開けず、ネットの不調の可能性")
+                act = "次の巡回でもう一度確かめます (対応不要)"
+            else:
+                why = (f"公開ページが無い {conf.get('gone', 0)}件は次の夜にもう一度確かめて"
+                       f"公開終了にします / ページが開いた {conf.get('alive', 0)}件 /"
+                       f" 確かめられない {conf.get('unknown', 0)}件")
+                act = ("ページが開いた・確かめられない求人は、エアワークで公開を終えていれば"
+                       " HubSpot で公開終了にしてください")
+            notes.append(report_sheet.row(
+                notice, "要確認", company, target,
+                f"エアワークの一覧から消えた公開中の求人 {cap}件の公開終了を見送りました"
+                f" (公開中の {int(_ev_ratio() * 100)}% を超えたため。{why})", act))
+        if int(conf.get("confirmed") or 0):
+            notes.append(report_sheet.row(
+                notice, "公開終了", company, target,
+                f"公開ページが 2 回 (12 時間以上あけて) 無かった求人 {conf['confirmed']}件を公開終了にしました",
+                "対応不要 (エアワークで再び公開されれば自動で公開中に戻ります)"))
+        if int(res.get("ends_reopened") or 0):
+            notes.append(report_sheet.row(
+                notice, "要確認", company, target,
+                f"公開ページで確かめて公開終了にした求人 {res['ends_reopened']}件が、"
+                "エアワークで再び公開中になったので公開中に戻しました",
+                "対応不要。何度も続くなら教えてください (判定の見直し)"))
+        if res.get("end_search_failed"):
+            notes.append(report_sheet.row(
+                notice, "要確認", company, target,
+                "HubSpot で公開中の求人を検索できず、公開終了を見送りました",
+                "次の巡回で自動で処理します (対応不要)"))
+        img = r.get("images")
+        if isinstance(img, dict) and "error" in img:
+            errs.append(report_sheet.row(notice, "NG", company, target,
+                                         f"画像の処理が失敗しました ({img['error']})",
+                                         "PC のログを確認してください"))
+        elif isinstance(img, dict):
+            if int(img.get("write_failed") or 0):
+                errs.append(report_sheet.row(
+                    notice, "NG", company, target,
+                    f"画像を HubSpot に書けませんでした {img['write_failed']}件",
+                    "PC のログを確認してください"))
+            for reason, n in (img.get("page_failed_reasons") or {}).items():
+                what, action = _IMAGE_REASON.get(reason, (reason, "PC のログを確認してください"))
+                notes.append(report_sheet.row(notice, "画像取れず", company, target,
+                                              f"{what}: {n}件", action))
+        bill = r.get("billing")
+        if isinstance(bill, str) and bill.startswith("error"):
+            errs.append(report_sheet.row(notice, "NG", company, target,
+                                         f"課金の作成に失敗しました ({bill})",
+                                         "次の回で自動でやり直します"))
+    return errs + notes
+
+
+def _ev_ratio() -> float:
+    try:
+        from scripts.job_application_sync import end_vanished_listings as _ev
+        return float(_ev.MAX_END_RATIO)
+    except Exception:  # noqa: BLE001
+        return 0.2
+
+
+def _billing_report_rows(results: list, notice: str) -> list:
+    rows = []
+    for r in results:
+        if r.get("status") != "error":
+            continue
+        lid = r.get("login_id", "") or ""
+        cause, action = alert_text.classify_aw_error(r.get("error", ""))
+        if cause.startswith("原因を分類できません"):
+            cause = plog.redact(r.get("error", ""), [lid])[:300]
+        rows.append(report_sheet.row(notice, "NG", r.get("company", ""),
+                                     f"ログインID {_mask(lid)}" if lid else "", cause, action))
+    return rows
+
+
+def _notify_with_report(message: str, rows: list, dry_run: bool = False) -> None:
+    """通知に対象一覧のタブの URL を付けて送る。一覧が書けなくても通知は送る。"""
+    url = "" if dry_run else report_sheet.publish(report_sheet.TAB_AW_CRAWL, rows)
+    _slack_notify(message + report_sheet.link_line(url, rows))
 
 
 def _slack_notify(message: str) -> None:
@@ -273,6 +530,13 @@ async def process_one(sem: asyncio.Semaphore, acc: dict, out_dir: Path,
     async with sem:
         login_id = acc.get("login_id", "")
         company = acc.get("company_name", "")
+        # ★AirWork の CloudFront が 403 を返した後は触らない。触る前は、応募の取り込みと
+        #   共通の「社と社の間の最低間隔」を守る (2026-10-13、fetchers/aw_pace.py)。
+        if _aw_pace.is_blocked():
+            return {"login_id": login_id, "company": company,
+                    "status": "not_ready" if phase == "collect" else "error",
+                    "error": "AirWork が403を返したため、アクセスを止めています"}
+        await asyncio.to_thread(_aw_pace.wait_company_turn)
         try:
             t0 = datetime.now()
 
@@ -286,9 +550,11 @@ async def process_one(sem: asyncio.Semaphore, acc: dict, out_dir: Path,
 
             # --- Phase2(collect) / full: DL→A-2 ---
             mode = "collect" if phase == "collect" else "full"
+            xkw_age = ({"max_age_min": acc["export_max_age_min"]}
+                       if acc.get("export_max_age_min") is not None else {})
             zip_or_xlsx = await fetch_aw_xlsx(
                 login_id, acc.get("password", ""), out_dir,
-                headless=headless, mode=mode,
+                headless=headless, mode=mode, **xkw_age,
             )
             xlsx_path = _extract_xlsx_from_zip(zip_or_xlsx)
             # LISTINGのlogin表現は bid(顧客管理シートのログインID)に統一(2026-07-27)。
@@ -312,11 +578,46 @@ async def process_one(sem: asyncio.Semaphore, acc: dict, out_dir: Path,
                                      strict_client_code=False, **xkw),
             )
             t1 = datetime.now()
-            return {
+            out = {
                 "login_id": login_id, "company": company, "status": "ok",
                 "xlsx_path": str(xlsx_path), "result": result,
                 "duration_sec": (t1 - t0).total_seconds(),
             }
+            # ★2026-10-16 (ユーザー指示「画像は求人と一緒に」): 取り込んだ直後に、この社の
+            #   公開中の求人の画像の URL を公開ページから読み、変わったものだけ書く。
+            #   AirWork の管理画面には入らない (ログイン不要の公開ページ)。失敗しても求人は成功のまま。
+            if not dry_run and os.environ.get("JAS_AW_IMAGES", "1") != "0":
+                try:
+                    out["images"] = await asyncio.to_thread(
+                        _images.update_company_images, login_id,
+                        os.environ.get("HUBSPOT_ACCESS_TOKEN", ""), recruit_url)
+                except Exception as e:  # noqa: BLE001
+                    out["images"] = {"error": type(e).__name__}
+                print(f"  画像 ({plog.mask_name(company)}): {out['images']}", flush=True)
+            # ★2026-10-16 (ユーザー指示「課金も求人と一緒に」): 直近の完了週の有料広告実績が
+            #   まだなら、この社の作成ボタンを押して待ち行列に積む (できあがりは数分〜15分後。
+            #   取りに行くのは 5 分ごとの urgent の回の billing-collect)。週に 1 回だけ押す。
+            if not dry_run and os.environ.get("JAS_AW_BILLING", "1") != "0":
+                try:
+                    out["billing"] = await _billing_create_if_due(
+                        login_id, acc.get("password", ""), company, headless)
+                except Exception as e:  # noqa: BLE001
+                    out["billing"] = f"error:{type(e).__name__}"
+                print(f"  課金 ({plog.mask_name(company)}): {out['billing']}", flush=True)
+            # ★2026-11-05 (ユーザー承認): 応募一覧も読み、直近の応募が HubSpot にあるかを確かめる。
+            #   シート1 に通知が入らなかった応募は取り込みにも通知にも現れないため。
+            #   夜の巡回だけ (run_dev_crawl.ps1 の nightly が JAS_AW_APPLICANT_CHECK=1 を付ける)。
+            if not dry_run and os.environ.get("JAS_AW_APPLICANT_CHECK", "0") == "1":
+                try:
+                    out["applicants"] = await asyncio.to_thread(
+                        _appcheck.check_company, login_id, acc.get("password", ""),
+                        company, out_dir, os.environ.get("HUBSPOT_ACCESS_TOKEN", ""),
+                        headless)
+                except Exception as e:  # noqa: BLE001
+                    out["applicants"] = {"error": type(e).__name__}
+                print(f"  応募の突き合わせ ({plog.mask_name(company)}): {out['applicants']}",
+                      flush=True)
+            return out
         except AWNotReadyError as e:
             # Phase2で生成物未完 → 再キュー
             return {"login_id": login_id, "company": company,
@@ -342,6 +643,23 @@ async def process_one(sem: asyncio.Semaphore, acc: dict, out_dir: Path,
 # ============================================================================
 # orchestrator 本体
 # ============================================================================
+def _images_total(results: list[dict]) -> dict:
+    """社ごとの画像の件数を合計する (読めなかった理由ごとの件数も)。画像の処理が無ければ空。"""
+    tot: dict = {}
+    for r in results:
+        st = r.get("images")
+        if not isinstance(st, dict) or "error" in st:
+            continue
+        for k, v in st.items():
+            if isinstance(v, dict):
+                sub = tot.setdefault(k, {})
+                for kk, vv in v.items():
+                    sub[kk] = sub.get(kk, 0) + int(vv)
+            elif isinstance(v, int):
+                tot[k] = tot.get(k, 0) + v
+    return tot
+
+
 def _sanitize(r: dict) -> dict:
     """ログ書出前のフィールド除去 (PW 等の機微情報を念のため落とす)。
 
@@ -423,7 +741,9 @@ async def orchestrate(parallel: int = 5,
                       from_active_deals: bool = False,
                       from_applications: bool = False,
                       applications_cutoff: str = "",
-                      phase: str = "full") -> dict:
+                      phase: str = "full",
+                      from_urgent_queue: bool = False,
+                      skip_ok_since: float = 0.0) -> dict:
     """AW アカウントを並列処理。
 
     Args:
@@ -520,6 +840,25 @@ async def orchestrate(parallel: int = 5,
         return {"ok": ok, "ng": ng, "not_ready": nr, "total": total,
                 "log": str(log_path)}
 
+    accounts = []
+    if from_urgent_queue:
+        # ★2026-10-16: 応募の求人が HubSpot に無かった社だけを取る (fetchers/aw_urgent_queue.py)。
+        pend = _urgent.pending()
+        urgent_job_ids = {lid: list(e.get("job_ids") or []) for lid, e in pend.items()}
+        if not pend:
+            print("[orchestrate] すぐ取りに行く待ち行列は空です", flush=True)
+            return {"ok": 0, "ng": 0, "total": 0, "log": None}
+        index: dict = {}
+        for prefer in ("A", "B"):
+            for a in iter_aw_accounts(active_only=False, prefer=prefer):
+                index.setdefault(a.get("login_id"), a)
+        for lid in pend:
+            if lid in index:
+                accounts.append(index[lid])
+            else:   # シートから消えた社は取りに行けない
+                _urgent.finish(lid, ok=False)
+        print(f"[orchestrate] すぐ取りに行く待ち行列: {len(pend)}社 → "
+              f"今回 {min(len(accounts), limit or len(accounts))}社", flush=True)
     if from_applications:
         # 応募起点(ブートストラップ, 2026-07-23): AW求人がHubSpotに未存在の導入期に、
         # 「応募が来た社」の求人を一括習得するための入口。日常の差分検知は別(温存)。
@@ -543,16 +882,24 @@ async def orchestrate(parallel: int = 5,
         print(f"[orchestrate] --from-applications: 応募{len(items)}件 → "
               f"AW解決アカウント {len(accounts)}社(cutoff={applications_cutoff})",
               flush=True)
-    elif from_active_deals:
+    if from_active_deals:
         # Deal起点: アクティブDeal(納品管理pipeline)のkanri_mail → AWアカウント解決。
         # シート順(古い会社混入)を排除し「現役顧客」のみを巡回対象にする。
+        # ★2026-10-16 (ユーザー承認 B): --from-applications と一緒に指定したら両方を足す
+        #   (受注中の全社 + 受注の一覧に無いが最近応募が来た社)。同じ login_id は1つにする。
         deal_mails = _fetch_active_deal_mails()
-        accounts, unresolved = resolve_accounts_for_mails(
+        deal_accounts, unresolved = resolve_accounts_for_mails(
             deal_mails, active_only=True, prefer="A")
+        have = {a.get("login_id") for a in accounts}
+        for a in deal_accounts:
+            if a.get("login_id") not in have:
+                have.add(a.get("login_id"))
+                accounts.append(a)
         print(
             f"[orchestrate] --from-active-deals: Deal管理メール "
             f"{len(set(m.lower() for m in deal_mails))}ユニーク → "
-            f"AW解決 {len(accounts)} / 未解決 {len(unresolved)}",
+            f"AW解決 {len(deal_accounts)} (応募起点と合わせて {len(accounts)}社) / "
+            f"未解決 {len(unresolved)}",
             flush=True,
         )
         # 未解決(シートID/PW整備で埋まる分)をログ出力
@@ -564,7 +911,7 @@ async def orchestrate(parallel: int = 5,
                 {"unresolved_count": len(unresolved), "mails": unresolved},
                 ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"[orchestrate] 未解決メール一覧: {ur_path}", flush=True)
-    else:
+    if not (from_applications or from_active_deals or from_urgent_queue):
         # 顧客管理シートは下=最新。最新顧客から検証するため逆順(下から)で処理する。
         accounts = list(iter_aw_accounts(active_only=True))[::-1]
     if target_login_ids:
@@ -577,10 +924,32 @@ async def orchestrate(parallel: int = 5,
         )
     # incremental: 全社一斉を避け「N社ずつローテーション」で巡回 (2026-07-09)。
     # from_active_deals/from_applications + limit のときカーソルを進めて続きから処理。
-    if limit and (from_active_deals or from_applications) and not target_login_ids:
-        accounts = _rotate_slice(accounts, limit, out_dir, key=phase)
-    elif limit:
+    if (from_active_deals or from_applications) and not target_login_ids:
+        last_ok = _load_last_ok()
+        accounts = _order_stale_first(accounts, last_ok)
+        if skip_ok_since:
+            # ★2026-10-16 (ユーザー指示「一回ゆっくりでもいいからやりきって」): 同じ夜の
+            #   2 回目以降は、この夜すでに取れた社を飛ばし、取れなかった社だけ回る。
+            before = len(accounts)
+            accounts = [a for a in accounts
+                        if last_ok.get(a.get("login_id", ""), 0.0) < skip_ok_since]
+            stopped = _load_last_ok(LOGIN_STOP_PATH)
+            n_ok = before - len(accounts)
+            before = len(accounts)
+            accounts = [a for a in accounts
+                        if stopped.get(a.get("login_id", ""), 0.0) < skip_ok_since]
+            print(f"[orchestrate] この回で取れた社 {n_ok}社と、ID/PW誤り・規約の再同意で"
+                  f"止まった社 {before - len(accounts)}社を除き、"
+                  f"残り {len(accounts)}社を処理", flush=True)
+        if limit:
+            print(f"[orchestrate] 最後に取れたのが古い順に {min(limit, len(accounts))}/"
+                  f"{len(accounts)}社を処理", flush=True)
+    if limit:
         accounts = accounts[:limit]
+    if from_urgent_queue:
+        # ★至急の取得は、新しく出た求人を取るためのもの。古いファイルを使わず作り直す (2026-11-12)
+        accounts = [{**a, "export_max_age_min": getattr(_awf, "URGENT_EXPORT_MAX_AGE_MIN", 10)}
+                    for a in accounts]
     total = len(accounts)
     print(
         f"[orchestrate] target={total} accounts, "
@@ -598,6 +967,13 @@ async def orchestrate(parallel: int = 5,
     async def _wrapped(acc: dict) -> dict:
         r = await process_one(sem, acc, out_dir, dry_run, headless, phase=phase)
         done_count["n"] += 1
+        if r["status"] == "ok" and phase == "full" and not dry_run:
+            _record_last_ok(r.get("login_id", ""))
+        elif (r["status"] == "error" and phase == "full" and not dry_run
+              and _is_login_stop(r.get("error", ""))):
+            _record_last_ok(r.get("login_id", ""), path=LOGIN_STOP_PATH)
+        if from_urgent_queue and not dry_run and r["status"] != "ok":
+            _urgent.finish(r.get("login_id", ""), ok=False)
         marker = {"ok": "OK ", "queued": "QUEUED ",
                   "error": "NG "}.get(r["status"], r["status"] + " ")
         print(
@@ -614,9 +990,19 @@ async def orchestrate(parallel: int = 5,
     # C: per-account結果を状態JSONに保存 + Slackサマリ (住み分け・ログ行き先A+B)
     acct_summary = _write_account_results(results, out_dir, phase)
     print(f"[orchestrate] 住み分け({phase}): {acct_summary}", flush=True)
-    _slack_notify(
+    notice = "至急の取得" if from_urgent_queue else f"求人の巡回({phase})"
+    _notify_with_report(
         f"🔄 AW巡回({phase}) {total}社処理: "
-        + " / ".join(f"{k}={v}" for k, v in acct_summary.items()))
+        + " / ".join(f"{k}={v}" for k, v in acct_summary.items()),
+        _report_rows(results, notice), dry_run)
+    if from_urgent_queue and not dry_run:
+        _deal_link_urgent(results, urgent_job_ids)
+        # ★2026-10-27: 取れた社を待ち行列から外すのは、取引・担当者を付けた後。応募の取り込みは
+        #   待ち行列から外れた社の応募を作るので、先に外すと担当者が付く前に応募ができてしまう。
+        for r in results:
+            if r["status"] == "ok":
+                _urgent.finish(r.get("login_id", ""), ok=True)
+        _relink_urgent(results, urgent_job_ids)
 
     # --- Phase1(create): 生成トリガー成功社をキューに保存 (Phase2引き継ぎ) ---
     if phase == "create":
@@ -684,6 +1070,9 @@ async def orchestrate(parallel: int = 5,
                     status=r.get("status"), error=r.get("error", ""),
                     result=r.get("result"))
 
+    img = _images_total(sanitized)
+    if img:
+        print(f"[orchestrate] 画像の合計: {img}", flush=True)
     print(
         f"[orchestrate-done] ok={ok} ng={ng} total={total} log={log_path}",
         flush=True,
@@ -719,6 +1108,71 @@ def _save_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+BILLING_COLLECT_MAX_ERRORS = 3
+BILLING_COLLECT_BACKOFF_MIN = 30
+
+
+def _billing_retry_wait(meta: dict, now: datetime) -> bool:
+    """受け取りの失敗のあと、次に試すまでの待ちの間なら True。"""
+    try:
+        return now < datetime.fromisoformat(meta.get("retry_after", ""))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _billing_mark_error(meta: dict, now: datetime) -> bool:
+    """受け取りの失敗を数え、次に試す時刻を 30 分・60 分と延ばす。上限に達したら True (外す)。"""
+    n = int(meta.get("errors", 0)) + 1
+    meta["errors"] = n
+    meta["retry_after"] = (now + timedelta(minutes=BILLING_COLLECT_BACKOFF_MIN * n)).isoformat()
+    return n >= BILLING_COLLECT_MAX_ERRORS
+
+
+async def _billing_create_if_due(login_id: str, password: str, company: str,
+                                 headless: bool = True) -> str:
+    """直近の完了週の有料広告実績を、まだ取っていなければ作成だけする。結果の種類を返す。
+
+    skip   : 保存済み・データ無しと確定済み・作成済みで待ち行列にある
+    queued : 作成した (待ち行列に積んだ)
+    saved  : 作成済みのファイルが残っていて、その場で保存できた
+    empty  : その週のデータが無い (以後その週は押さない)
+    それ以外は fetch_aw_billing_weeks の status (error / not_ready)。
+    """
+    from scripts.job_application_sync.fetchers import aw_billing_fetcher as bf
+    out_dir = bf.DEFAULT_OUT_DIR
+    week = bf.last_full_week()
+    wk = week.isoformat()
+    with _billing_state_lock():
+        empty = _load_json(BILLING_EMPTY_PATH)
+        queue = _load_json(BILLING_QUEUE_PATH)
+    if (bf.has_saved(out_dir, login_id, week) or wk in empty.get(login_id, [])
+            or (queue.get(login_id) or {}).get("week_start") == wk):
+        return "skip"
+    if _aw_pace.is_blocked():
+        return "not_ready"
+    res = await bf.fetch_aw_billing_weeks(login_id, password, [week], out_dir,
+                                          headless=headless, mode="create")
+    st = next((x for w, x, _ in res if w == week), "error")
+    with _billing_state_lock():
+        empty = _load_json(BILLING_EMPTY_PATH)
+        queue = _load_json(BILLING_QUEUE_PATH)
+        if st == "empty":
+            lst = empty.setdefault(login_id, [])
+            if wk not in lst:
+                lst.append(wk)
+            _save_json(BILLING_EMPTY_PATH, empty)
+        elif st == "queued":
+            queue[login_id] = {"company": company, "week_start": wk,
+                               "triggered_at": datetime.now().isoformat()}
+            _save_json(BILLING_QUEUE_PATH, queue)
+    return st
+
+
+def _billing_state_lock():
+    """課金の待ち行列・データ無しの記録を、巡回と urgent の回で同時に書き換えないための鍵。"""
+    return _aw_pace._file_lock(BILLING_QUEUE_PATH.with_suffix(".lock"))
+
+
 def _billing_status(week_results: list, mode: str) -> str:
     """週ごとの結果から 1 アカウントの status を決める。"""
     st = {s for _, s, _ in week_results}
@@ -739,6 +1193,12 @@ async def process_billing_one(sem: asyncio.Semaphore, acc: dict, weeks: list,
         login_id = acc.get("login_id", "")
         company = acc.get("company_name", "")
         pw = acc.get("password", "")
+        # ★2026-10-16: 求人・応募の取得と同じく、403 で止めている間は触らず、
+        #   社の始まりは PC 全体で 30〜50 秒ずらす (以前は課金だけ間隔を守っていなかった)。
+        if _aw_pace.is_blocked():
+            return {"login_id": login_id, "company": company, "status": "not_ready",
+                    "error": "AirWork が403を返したため、アクセスを止めています"}
+        await asyncio.to_thread(_aw_pace.wait_company_turn)
         t0 = datetime.now()
         try:
             res = await bf.fetch_aw_billing_weeks(
@@ -794,8 +1254,13 @@ async def orchestrate_billing(phase: str, weeks: list, parallel: int = 5,
     sem = asyncio.Semaphore(parallel)
     empty = _load_json(BILLING_EMPTY_PATH)   # {login_id: [週の月曜 ISO,...]} データ無し確定の週
 
+    queued_now = _load_json(BILLING_QUEUE_PATH)
+
     def pending_weeks(lid: str) -> list:
         skip = set(empty.get(lid, []))
+        # 作成済みで受け取り待ちの週は、もう一度作成しない (2026-10-16)
+        if (queued_now.get(lid) or {}).get("week_start"):
+            skip.add(queued_now[lid]["week_start"])
         return [w for w in weeks if w.isoformat() not in skip
                 and not bf.has_saved(out_dir, lid, w)]
 
@@ -805,6 +1270,27 @@ async def orchestrate_billing(phase: str, weeks: list, parallel: int = 5,
         slice_n = limit if limit else int(os.environ.get("AW_COLLECT_SLICE", "20"))
         q_slice = _rotate_slice(q_items, slice_n, out_dir, key="billing-collect")
         jobs = []
+        # ★2026-10-16: 作成から 24 時間でファイルは消える。20 時間を過ぎた分は待ち行列から外し、
+        #   次の巡回で作り直す (いつまでも not_ready で残り続けないように)。
+        stale_h = float(os.environ.get("AW_BILLING_QUEUE_MAX_HOURS", "20"))
+        now = datetime.now()
+        for lid, meta in list(queue.items()):
+            try:
+                age = (now - datetime.fromisoformat(meta.get("triggered_at", ""))).total_seconds()
+            except Exception:  # noqa: BLE001
+                age = 0
+            if age > stale_h * 3600:
+                queue.pop(lid, None)
+        if len(queue) != len(q_items):
+            with _billing_state_lock():
+                cur = _load_json(BILLING_QUEUE_PATH)
+                for lid in [k for k, _ in q_items if k not in queue]:
+                    cur.pop(lid, None)
+                _save_json(BILLING_QUEUE_PATH, cur)
+        q_slice = [kv for kv in q_slice if kv[0] in queue]
+        # ★2026-10-27: 同じ失敗を 5 分ごとに繰り返さない (岡安*** が 02:14 の作成から
+        #   20 時間、5 分ごとにログインして失敗し、そのたびに Slack に出ていた)。
+        q_slice = [kv for kv in q_slice if not _billing_retry_wait(kv[1], now)]
         for lid, meta in q_slice:
             try:
                 wk = date.fromisoformat(meta.get("week_start", ""))
@@ -823,6 +1309,19 @@ async def orchestrate_billing(phase: str, weeks: list, parallel: int = 5,
             accounts = accounts[:limit]
         jobs = [(a, pending_weeks(a.get("login_id", ""))) for a in accounts]
         jobs = [(a, w) for a, w in jobs if w]
+        # ★2026-10-20: 巡回で ID/PW 誤り・規約の再同意と分かった社 (AW_LOGIN_STOP_HOURS 時間以内) は、
+        #   作成のやり直しでもログインしない。巡回の最後の作成のやり直しが、この 36 社に
+        #   誤ったパスワードのログインをもう一度ずつしていた (1 社 60〜90 秒の順番も使う)。
+        #   ★2026-10-23 ユーザー指示: 止める時間は 20 時間 → 10 時間。
+        stop_h = float(os.environ.get("AW_LOGIN_STOP_HOURS", "10"))
+        stopped = _load_last_ok(LOGIN_STOP_PATH)
+        cutoff = time.time() - stop_h * 3600
+        n_before = len(jobs)
+        jobs = [(a, w) for a, w in jobs
+                if stopped.get(a.get("login_id", ""), 0.0) < cutoff]
+        if len(jobs) != n_before:
+            print(f"[orchestrate] ID/PW誤り・規約の再同意で止まっている {n_before - len(jobs)}社は"
+                  f"作成しません", flush=True)
         print(f"[orchestrate] phase={phase}: 対象 {len(jobs)}社 / 週 "
               f"{weeks[0].isoformat() if weeks else '-'}〜{weeks[-1].isoformat() if weeks else '-'}"
               f" ({len(weeks)}週), parallel={parallel}", flush=True)
@@ -849,31 +1348,40 @@ async def orchestrate_billing(phase: str, weeks: list, parallel: int = 5,
     results = await asyncio.gather(*[_wrapped(a, w) for a, w in jobs])
 
     # --- 状態の更新 (キュー / データ無しの週) ---
-    queue = _load_json(BILLING_QUEUE_PATH)
-    for r in results:
-        lid = r["login_id"]
-        for wk, st in (r.get("week_status") or {}).items():
-            if st == "empty":
-                lst = empty.setdefault(lid, [])
-                if wk not in lst:
-                    lst.append(wk)
-        if phase == "billing-create" and r["status"] == "queued":
-            first = next((w for w, s in (r.get("week_status") or {}).items()
-                          if s == "queued"), "")
-            queue[lid] = {"company": r.get("company", ""), "week_start": first,
-                          "triggered_at": datetime.now().isoformat()}
-        elif phase == "billing-collect":
-            if r["status"] == "ok":
-                queue.pop(lid, None)
-        elif phase == "billing-full":
-            queue.pop(lid, None) if r["status"] == "ok" else None
-    _save_json(BILLING_EMPTY_PATH, empty)
-    _save_json(BILLING_QUEUE_PATH, queue)
+    with _billing_state_lock():
+        empty = _load_json(BILLING_EMPTY_PATH)   # 巡回が並行して書いた分を取り込む
+        queue = _load_json(BILLING_QUEUE_PATH)
+        for r in results:
+            lid = r["login_id"]
+            for wk, st in (r.get("week_status") or {}).items():
+                if st == "empty":
+                    lst = empty.setdefault(lid, [])
+                    if wk not in lst:
+                        lst.append(wk)
+            if phase == "billing-create" and r["status"] == "queued":
+                first = next((w for w, s in (r.get("week_status") or {}).items()
+                              if s == "queued"), "")
+                queue[lid] = {"company": r.get("company", ""), "week_start": first,
+                              "triggered_at": datetime.now().isoformat()}
+            elif phase == "billing-collect":
+                if r["status"] == "ok":
+                    queue.pop(lid, None)
+                elif r["status"] == "error" and lid in queue:
+                    if _billing_mark_error(queue[lid], datetime.now()):
+                        queue.pop(lid, None)
+                        print(f"[orchestrate] {plog.mask_name(r.get('company', ''))}: 受け取りに"
+                              f"{BILLING_COLLECT_MAX_ERRORS}回続けて失敗したので待ち行列から外します"
+                              f" (次の巡回で作り直す)", flush=True)
+            elif phase == "billing-full":
+                queue.pop(lid, None) if r["status"] == "ok" else None
+        _save_json(BILLING_EMPTY_PATH, empty)
+        _save_json(BILLING_QUEUE_PATH, queue)
 
     summary = _write_account_results(results, out_dir, phase)
     print(f"[orchestrate] 住み分け({phase}): {summary}", flush=True)
-    _slack_notify(f"🔄 AW有料広告実績({phase}) {total}社処理: "
-                  + " / ".join(f"{k}={v}" for k, v in summary.items()))
+    _notify_with_report(f"🔄 AW有料広告実績({phase}) {total}社処理: "
+                        + " / ".join(f"{k}={v}" for k, v in summary.items()),
+                        _billing_report_rows(results, f"課金の取得({phase})"))
     ok = sum(1 for r in results if r["status"] in ("ok", "queued"))
     ng = sum(1 for r in results if r["status"] == "error")
     nr = sum(1 for r in results if r["status"] == "not_ready")
@@ -945,6 +1453,10 @@ def parse_args(argv=None):
     p.add_argument("--from-applications", action="store_true",
                    help="応募起点(導入期ブートストラップ): 応募が来た社の求人を一括習得。"
                         "シート1のAW応募→AWアカウント解決を対象にする")
+    p.add_argument("--from-urgent-queue", action="store_true",
+                   help="応募の求人が HubSpot に無かった社だけを取る (aw_urgent_queue)")
+    p.add_argument("--skip-ok-since", type=float, default=0.0,
+                   help="この時刻 (epoch 秒) 以降に求人を取れた社は飛ばす (同じ夜のやり直し用)")
     p.add_argument("--applications-cutoff", default="",
                    help="--from-applications の応募日カットオフ(ISO YYYY-MM-DD, 空=全件)")
     p.add_argument("--phase",
@@ -995,6 +1507,8 @@ def main(argv=None):
         from_applications=args.from_applications,
         applications_cutoff=args.applications_cutoff,
         phase=args.phase,
+        from_urgent_queue=args.from_urgent_queue,
+        skip_ok_since=args.skip_ok_since,
     ))
 
 

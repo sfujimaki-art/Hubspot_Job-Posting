@@ -74,12 +74,18 @@ def test_求人が見つからなければ担当者を入れない(hr_row):
     assert "hubspot_owner_id" not in client.created_appts[0]["properties"]
 
 
-def test_AirWork応募は従来どおり求人のOwner(aw_row):
+def test_AirWork応募は取引の担当者で求人のOwnerは使わない(aw_row):
+    # 専用PC の AirWork 取り込み (2026-11-12) と同じ: 取引の担当者。決まらなければ未設定
     client = ai.DryRunClient(listings_aw={("AW-2002", "login_user_a"): "L-2"})
-    client.listing_owners = {"L-2": "O-DEAL-OWNER"}
+    client.listing_owners = {"L-2": "O-LISTING-OWNER"}
     client.listing_consultants = {"L-2": "O-CONSULT"}
+    client.deal_owners = {"L-2": "O-DEAL-OWNER"}
     ai.process_applicant(aw_row, client)
     assert client.created_appts[0]["properties"]["hubspot_owner_id"] == "O-DEAL-OWNER"
+    client = ai.DryRunClient(listings_aw={("AW-2002", "login_user_a"): "L-2"})
+    client.listing_owners = {"L-2": "O-LISTING-OWNER"}
+    ai.process_applicant(aw_row, client)
+    assert "hubspot_owner_id" not in client.created_appts[0]["properties"]
 
 
 def test_重複応募の担当者が空ならコンサル担当で埋める(hr_row):
@@ -121,8 +127,11 @@ def test_applicant_owner_idは本番クライアントの取引群から選ぶ(m
     monkeypatch.setattr(cli, "_resolve_deal_group", lambda l, m, lo: (list(deals), deals))
     monkeypatch.setattr(cli, "owner_is_active", lambda oid: True)
     monkeypatch.setattr(cli, "get_listing_owner", lambda lid: "O-LISTING")
+    monkeypatch.setattr(cli, "_active_owners", lambda: {"O-SALES", "O-LIVE"})
     assert ai.applicant_owner_id(cli, "L-1", "HRハッカー") == "O-LIVE"
-    assert ai.applicant_owner_id(cli, "L-1", "AirWork") == "O-LISTING"
+    # AirWork は今の契約の取引の担当者 (専用PC の版、2026-11-12)
+    assert ai.applicant_owner_id(cli, "L-1", "AirWork") == "O-SALES"
+    assert ai.applicant_owner_id(cli, "L-1", "jobギア") == "O-LISTING"
     assert ai.applicant_owner_id(cli, None, "HRハッカー") is None
 
 
@@ -380,14 +389,15 @@ def _patch_client(monkeypatch, consultant="O-CONSULT"):
     monkeypatch.setattr(C, "get_listing_consultant", lambda self, l, m="", lo="": consultant)
     monkeypatch.setattr(C, "owner_is_active", lambda self, o: True)
     monkeypatch.setattr(C, "get_listing_owner", lambda self, l: "O-LISTING")
+    monkeypatch.setattr(C, "get_deal_owner", lambda self, l, m="", lo="": "O-DEAL")
     monkeypatch.setattr(C, "get_oubosaki_props", lambda self, *a: {})
     monkeypatch.setattr(C, "copy_listing_note", lambda self, *a: None)
     monkeypatch.setattr(C, "associate_appointment_to_listing", lambda self, *a: None)
 
 
 @pytest.mark.parametrize("media,expected", [("HRハッカー", "O-CONSULT"),
-                                             ("AirWork", "O-LISTING")])
-def test_再紐付けでもHRはコンサル担当_他は求人のOwner(monkeypatch, media, expected):
+                                             ("AirWork", "O-DEAL")])
+def test_再紐付けでもHRはコンサル担当_AWは取引の担当者(monkeypatch, media, expected):
     from scripts.job_application_sync import applicant_sync as asy
     _patch_client(monkeypatch)
     prop = "id_hrhakkaa" if media == "HRハッカー" else "id_airwork"
@@ -400,8 +410,8 @@ def test_再紐付けでもHRはコンサル担当_他は求人のOwner(monkeypa
         return _Resp({"results": [{"id": "L1", "properties": {
             prop: "J1", "hubspot_owner_id": "O-LISTING"}}]})
     patched: list = []
-    monkeypatch.setattr(asy.requests, "post", post)
-    monkeypatch.setattr(asy.requests, "patch",
+    monkeypatch.setattr(asy._http, "post", post)
+    monkeypatch.setattr(asy._http, "patch",
                         lambda url, **k: patched.append(k["json"]["properties"]))
     monkeypatch.setattr(asy, "slack_notify", lambda *a, **k: True)
     monkeypatch.setattr(asy.time, "sleep", lambda s: None)
@@ -410,8 +420,8 @@ def test_再紐付けでもHRはコンサル担当_他は求人のOwner(monkeypa
 
 
 @pytest.mark.parametrize("media,expected", [("HRハッカー", "O-CONSULT"),
-                                             ("AirWork", "O-LISTING")])
-def test_空欄埋めでもHRはコンサル担当_他は求人のOwner(monkeypatch, media, expected):
+                                             ("AirWork", "O-DEAL")])
+def test_空欄埋めでもHRはコンサル担当_AWは取引の担当者(monkeypatch, media, expected):
     from scripts.job_application_sync import applicant_sync as asy
     _patch_client(monkeypatch)
 

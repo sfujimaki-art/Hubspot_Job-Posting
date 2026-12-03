@@ -129,6 +129,20 @@ def test_oubosaki_address_falls_back_and_skips_empty(monkeypatch):
     assert "oubosaki_kinmuchi_juusho" not in props
 
 
+def test_airwork_listing_address():
+    import airwork_import as awi
+    row = {"media_job_id": "1", "original_status": "02",
+           "aw_honbun": "給与：x\n勤務地：〒100-0001 東京都千代田区架空町1-2 架空ビル\nアクセス：駅"}
+    p = awi.build_update_props(row, {}, "2026-11-26", "2026-11-26T00:00:00Z", "f.xlsx")
+    assert p["kinmuchi_juusho"] == "東京都千代田区架空町1-2"
+    p = awi.build_update_props(row, {"kinmuchi_juusho": "東京都千代田区架空町1-2"},
+                               "2026-11-26", "2026-11-26T00:00:00Z", "f.xlsx")
+    assert "kinmuchi_juusho" not in p
+    p = awi.build_create_props({**row, "job_name": "x"}, "2026-11-26", "2026-11-26T00:00:00Z",
+                               "f.xlsx", "login")
+    assert p["kinmuchi_juusho"] == "東京都千代田区架空町1-2"
+    assert not [k for k in p if k.startswith("hrhr_")]
+
 
 # ---- リクロジの求人票は元の HRハッカーの求人票の住所を写す (2026-11-27) ----
 from scripts.job_application_sync import reclogi_applicants as rl  # noqa: E402
