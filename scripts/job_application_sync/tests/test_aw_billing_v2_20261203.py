@@ -109,10 +109,27 @@ def test_v2_upgrades_existing_v1_rows_and_replaces_weeks_with_csv(tmp_path):
     imp.run(hub, tmp_path, apply=True, schema=2)
     perf, _ = written_perf(hub, "1")
     old, new = perf["rows"]
-    assert old == {"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": 5,
-                   "clicks": 1, "apply_starts": None, "applications": 0, "cost_yen": 100,
-                   "sponsored": None, "organic": None}
+    # ZIP の無い v1 の週: 上の数は sponsored へ移し、上の数と organic は null (2026-12-04 指示)
+    assert old == {"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": None,
+                   "clicks": None, "apply_starts": None, "applications": None, "cost_yen": None,
+                   "sponsored": {"impressions": 5, "clicks": 1, "apply_starts": None,
+                                 "applications": 0, "cost_yen": 100},
+                   "organic": None}
+    # ZIP を読み直せる週は ZIP の値 (上 = all、organic の課金は 0)
     assert new["impressions"] == 57 and new["organic"]["impressions"] == 7
+    assert new["organic"]["cost_yen"] == 0 and new["sponsored"]["cost_yen"] == 715
+    # 要約の課金は、上が null の週は sponsored の課金で数える
+    _, props = written_perf(hub, "1")
+    assert props["airwork_cost_total"] == 815
+
+
+def test_v2_organic_cost_in_csv_is_a_mismatch(tmp_path):
+    """無料の分に課金があるのは合計の確認で外す (書かずに数える)。"""
+    make_zip(tmp_path, [line("100", 57, 9, 2, 1, "800.0")],
+             [line("100", 50, 8, 2, 1, "715.0")], [line("100", 7, 1, 0, 0, "85.0")])
+    hub = FakeHub([rec("1", "100", LOGIN_A)])
+    out = imp.run(hub, tmp_path, apply=True, schema=2)
+    assert out["errors"].get("sum_mismatch_keys") == 1 and hub.written == []
 
 
 def test_v2_is_idempotent_and_v1_default_is_unchanged(tmp_path):

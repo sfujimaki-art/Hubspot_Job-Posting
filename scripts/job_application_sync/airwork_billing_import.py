@@ -181,8 +181,8 @@ def read_counts_csv(text, fallback_week):
 
 def _five(item, cost_zero=False):
     d = {k: (item or {}).get(k) for k, _ in V2_FIELDS}
-    if cost_zero and d["cost_yen"] is None:
-        d["cost_yen"] = 0
+    if cost_zero:
+        d["cost_yen"] = 0     # 無料 (organic) の課金は 0 円 (依頼書 4.5)。CSV に額があれば合計の確認で外れる
     return d
 
 
@@ -210,18 +210,28 @@ def zero_row_v2(week_start):
 
 
 def upgrade_row(row):
-    """v1 の行 -> v2 の形 (今の6項目はそのまま、足す項目は null)。v2 の行はそのまま。"""
+    """v1 の行 -> v2 の形。v2 の行はそのまま。
+
+    v1 は有料 (sponsor CSV) の数だけなので、上の数を sponsored に移し、上の数 (合計) と
+    organic は null にする (2026-12-04 ユーザー指示)。応募開始数は v1 に無いので null。
+    その週の ZIP を読み直せる場合は、merge_rows で ZIP から作った行に置き換わる。
+    """
     if "apply_starts" in row:
         return row
-    out = {k: row.get(k) for k in ("period_start", "period_end", "impressions", "clicks")}
-    out["apply_starts"] = None
-    out["applications"] = row.get("applications")
-    out["cost_yen"] = row.get("cost_yen")
-    out["sponsored"] = None
+    out = {k: row.get(k) for k in ("period_start", "period_end")}
+    out.update({k: None for k, _ in V2_FIELDS})
+    out["sponsored"] = {k: row.get(k) for k, _ in V2_FIELDS}   # apply_starts は None
     out["organic"] = None
     if "no_paid_ads" in row:
         out["no_paid_ads"] = row["no_paid_ads"]
     return out
+
+
+def row_cost(row):
+    """週の課金。合計が null (v1 から作り直した週) なら sponsored の課金 (無料の分は 0 円なので同じ)。"""
+    if row.get("cost_yen") is not None:
+        return row["cost_yen"]
+    return (row.get("sponsored") or {}).get("cost_yen") or 0
 
 
 def week_from_dirname(name):
@@ -408,16 +418,16 @@ def summarize(rows, new_summary=False):
     latest = max(row["period_start"] for row in rows)
     cutoff = (datetime.date.fromisoformat(latest) - datetime.timedelta(days=21)).isoformat()
     last4 = [row for row in rows if row["period_start"] >= cutoff]
-    cost4 = sum(row.get("cost_yen") or 0 for row in last4)
+    cost4 = sum(row_cost(row) for row in last4)
     apps4 = sum(row.get("applications") or 0 for row in last4)
     last = next(row for row in rows if row["period_start"] == latest)
     return {
         "airwork_cost_last4w": cost4,
         "airwork_applications_last4w": apps4,
         "airwork_cpa_last4w": round(cost4 / apps4) if apps4 > 0 else "",
-        "airwork_cost_last_week": last.get("cost_yen") or 0,
+        "airwork_cost_last_week": row_cost(last),
         "airwork_last_week_start": latest,
-        "airwork_cost_total": sum(row.get("cost_yen") or 0 for row in rows),
+        "airwork_cost_total": sum(row_cost(row) for row in rows),
         **({"airwork_apply_starts_last4w": sum(row.get("apply_starts") or 0 for row in last4),
             "airwork_organic_applications_last4w": sum(
                 (row.get("organic") or {}).get("applications") or 0 for row in last4)}
