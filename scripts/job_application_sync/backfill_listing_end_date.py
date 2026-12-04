@@ -1,27 +1,32 @@
 # -*- coding: utf-8 -*-
-"""公開終了の求人の掲載終了日 (keisaishuuryounichi) を、kyuujin_status の履歴で最後に
-「公開終了」になった日 (日本時間) で埋める (2026-12-04 ユーザー決定。一回限りの是正)。
+"""求人の掲載終了日・掲載開始日を、実際の日にそろえる (2026-12-04 ユーザー決定。一回限りの是正)。
 
-- 対象: kyuujin_status=公開終了 で id_hrhakkaa か id_airwork がある求人。
-- 日付: 履歴の新しい方から「公開終了」が続く間をさかのぼり、その始まり (直前が公開終了でない
-  変更) の時刻を日本時間の日付にする。
-- 履歴の最初から公開終了 (公開終了への変更が履歴に無い。同期開始より前に終わった求人など) は書かない。
-  今の値 (予定日など) もそのまま。件数だけ出す。
-- 今の値 (予定日・空) と違えば書く。同じなら書かない (2 回目の dry-run で 0 件になる)。
+掲載終了日 (keisaishuuryounichi) — 公開終了の HRハッカー・AirWork の求人:
+- kyuujin_status の履歴の新しい方から「公開終了」が続く間をさかのぼり、その始まりの時刻を
+  日本時間の日付にして書く。今の値 (予定日・空) と違えば書く。
+- 履歴の最初から公開終了 (公開終了への変更が履歴に無い。同期開始より前に終わった求人など) は、
+  日付が分からない。今の値が今日より先の日 (予定日) なら消して空にする。空・過去の日はそのまま。
 
-CLI (既定は dry-run。件数と例 5 件だけ出す):
+掲載開始日 (koukai_kaishi_nichiji) — AirWork の求人 (状態は問わない):
+- 課金 ZIP の「初回掲載日時」(本番の置き場と過去分の置き場で、いちばん早い日) があればそれ。
+- 無ければ kyuujin_status の履歴で最初に「公開中」になった日 (日本時間)。
+- どちらも無ければ書かない。今の値と同じなら書かない。
+  HRハッカーの取り込みと同じく、その日の UTC 0 時のミリ秒で書く。
+
+2 回目に流すと書き込み予定は 0 件になる。
+
+CLI (既定は dry-run。件数を出す。--examples で求人名つきの例も出す):
   python scripts/job_application_sync/backfill_listing_end_date.py
-  python scripts/job_application_sync/backfill_listing_end_date.py --deal <取引ID> [--deal ...]   # その取引の求人だけ
+  python scripts/job_application_sync/backfill_listing_end_date.py --deal <取引ID> [--deal ...]
   python scripts/job_application_sync/backfill_listing_end_date.py --apply
 """
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,9 +38,12 @@ from scripts.job_application_sync import listing_end_date as _end  # noqa: E402
 
 BASE = "https://api.hubapi.com"
 P_END = _end.PROP_ENDED_ON
+P_START = "koukai_kaishi_nichiji"
 P_STATUS = "kyuujin_status"
-PROPS = ["hs_name", P_END, P_STATUS, "id_hrhakkaa", "id_airwork"]
+PROPS = ["hs_name", P_END, P_START, P_STATUS, "id_hrhakkaa", "id_airwork", "airwork_account_login_id"]
 HISTORY_BATCH = 50
+ZIP_DIRS = [Path.home() / "airwork-exports" / "billing",
+            Path.home() / "airwork-exports" / "billing_backfill_2026-06"]
 
 
 def media_of(props: dict) -> str:
@@ -46,11 +54,12 @@ def media_of(props: dict) -> str:
     return "その他"
 
 
-def ended_on(history: list) -> str | None:
-    """kyuujin_status の履歴 (新しい順・古い順どちらでも) → 最後に公開終了になった日 (JST)。
+def _jst_day(ts: str) -> str:
+    return _end.jst_today(datetime.fromisoformat(ts.replace("Z", "+00:00")))
 
-    今が公開終了でない・公開終了への変更が履歴に無い (最初から公開終了) なら None。
-    """
+
+def ended_on(history: list) -> str | None:
+    """kyuujin_status の履歴 → 最後に公開終了になった日 (JST)。分からなければ None。"""
     hs = sorted(history or [], key=lambda h: h.get("timestamp") or "")
     if not hs or hs[-1].get("value") != _end.ENDED:
         return None
@@ -59,62 +68,130 @@ def ended_on(history: list) -> str | None:
         i -= 1
     if i == 0:
         return None                       # 最初から公開終了 = 変わった日が分からない
-    ts = hs[i]["timestamp"].replace("Z", "+00:00")
-    return _end.jst_today(datetime.fromisoformat(ts))
+    return _jst_day(hs[i]["timestamp"])
 
 
-def current_day(v) -> str:
-    return str(v or "").strip()[:10]
+def first_open_on(history: list) -> str | None:
+    """kyuujin_status の履歴で最初に公開中になった日 (JST)。"""
+    for h in sorted(history or [], key=lambda h: h.get("timestamp") or ""):
+        if h.get("value") == "公開中":
+            return _jst_day(h["timestamp"])
+    return None
 
 
-def plan(listings: list, today: str) -> tuple[list, Counter, list]:
-    """listings: [{id, properties, history}]。返り値: (書く [{id, properties}], 件数, 例)。"""
+def day_of(v) -> str:
+    """HubSpot の日付・日時の値 → YYYY-MM-DD (ミリ秒も読む)。"""
+    s = str(v or "").strip()
+    if s.isdigit() and len(s) >= 12:
+        return datetime.fromtimestamp(int(s) / 1000, timezone.utc).date().isoformat()
+    return s[:10]
+
+
+def start_value(day: str) -> str:
+    d = date.fromisoformat(day)
+    return str(int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000))
+
+
+def plan_end(l: dict, today: str, c: Counter, examples: list) -> dict:
+    p = l["properties"]
+    med = media_of(p)
+    new = ended_on(l.get("history"))
+    cur = day_of(p.get(P_END))
+    if new is None:
+        if cur and cur > today:
+            c[(med, "終了日", "履歴なし・予定日を消して空にする")] += 1
+            examples.append((med, "終了日", p.get("hs_name") or "", cur, ""))
+            return {P_END: ""}
+        c[(med, "終了日", "履歴なし・今も空" if not cur else "履歴なし・過去の日を残す")] += 1
+        return {}
+    if cur == new:
+        c[(med, "終了日", "同じ (書かない)")] += 1
+        return {}
+    kind = "新しく埋まる" if not cur else ("予定日を上書き" if cur > today else "過去の日を書き直す")
+    c[(med, "終了日", kind)] += 1
+    examples.append((med, "終了日", p.get("hs_name") or "", cur, new))
+    return {P_END: new}
+
+
+def plan_start(l: dict, firsts: dict, c: Counter, examples: list) -> dict:
+    p = l["properties"]
+    key = ((p.get("airwork_account_login_id") or "").strip(), (p.get("id_airwork") or "").strip())
+    z = firsts.get(key)
+    new, src = (z, "ZIP の初回掲載日時") if z else (first_open_on(l.get("history")), "履歴で最初に公開中")
+    cur = day_of(p.get(P_START))
+    if not new:
+        c[("AirWork", "開始日", "取れない (書かない)")] += 1
+        return {}
+    if cur == new:
+        c[("AirWork", "開始日", "同じ (書かない)")] += 1
+        return {}
+    c[("AirWork", "開始日", f"書く ({src})")] += 1
+    examples.append(("AirWork", "開始日", p.get("hs_name") or "", cur, new))
+    return {P_START: start_value(new)}
+
+
+def plan(ended: list, aw: list, firsts: dict, today: str) -> tuple[list, Counter, list]:
     c: Counter = Counter()
-    ups, examples = [], []
-    for l in listings:
-        p = l["properties"]
-        med = media_of(p)
-        new = ended_on(l.get("history"))
-        cur = current_day(p.get(P_END))
-        if new is None:
-            c[(med, "履歴なし・今も空" if not cur else "履歴なし・今の値を残す")] += 1
-            continue
-        if cur == new:
-            c[(med, "同じ (書かない)")] += 1
-            continue
-        kind = "新しく埋まる" if not cur else ("予定日を上書き" if cur > today else "過去の日を書き直す")
-        c[(med, kind)] += 1
-        ups.append({"id": str(l["id"]), "properties": {P_END: new}})
-        if len(examples) < 5 or (kind != "新しく埋まる" and sum(1 for e in examples if e[2] != "") < 3):
-            examples.append((med, p.get("hs_name") or "", cur, new))
-    return ups, c, examples[:8]
+    examples: list = []
+    by_id: dict = {}
+    for l in ended:
+        u = plan_end(l, today, c, examples)
+        if u:
+            by_id.setdefault(str(l["id"]), {}).update(u)
+    for l in aw:
+        u = plan_start(l, firsts, c, examples)
+        if u:
+            by_id.setdefault(str(l["id"]), {}).update(u)
+    return [{"id": k, "properties": v} for k, v in by_id.items()], c, examples
 
 
-# ---- HubSpot ------------------------------------------------------------------
-def search_ended(ids: list | None = None) -> list:
+# ---- 読み込み -----------------------------------------------------------------
+def zip_firsts(dirs=None) -> dict:
+    from scripts.job_application_sync import airwork_billing_import as abi
+    out: dict = {}
+    for d in dirs or ZIP_DIRS:
+        if not Path(d).exists():
+            continue
+        for k, v in abi.first_posted(d).items():
+            if k not in out or v < out[k]:
+                out[k] = v
+    return out
+
+
+def read_ids(ids: list) -> list:
     from scripts.job_application_sync import hs_paging
-    if ids:
-        out = []
-        for i in range(0, len(ids), 100):
-            j = hs_paging.post_retry(f"{BASE}/crm/v3/objects/0-420/batch/read",
-                                     {"inputs": [{"id": x} for x in ids[i:i + 100]], "properties": PROPS})
-            out += [o for o in j.get("results", [])
-                    if (o.get("properties") or {}).get(P_STATUS) == _end.ENDED]
-        return out
     out = []
-    for idp in ("id_hrhakkaa", "id_airwork"):
-        out += hs_paging.search_all_by_id("0-420", PROPS, [
-            {"propertyName": P_STATUS, "operator": "EQ", "value": _end.ENDED},
-            {"propertyName": idp, "operator": "HAS_PROPERTY"}])
-    seen, uniq = set(), []
-    for o in out:
-        if o["id"] not in seen:
-            seen.add(o["id"])
-            uniq.append(o)
-    return uniq
+    for i in range(0, len(ids), 100):
+        j = hs_paging.post_retry(f"{BASE}/crm/v3/objects/0-420/batch/read",
+                                 {"inputs": [{"id": x} for x in ids[i:i + 100]], "properties": PROPS})
+        out += j.get("results", [])
+    return out
 
 
-def attach_history(listings: list) -> list:
+def search(filters: list) -> list:
+    from scripts.job_application_sync import hs_paging
+    return hs_paging.search_all_by_id("0-420", PROPS, filters)
+
+
+def load(ids: list | None) -> tuple[list, list]:
+    """-> (公開終了の HRH・AW の求人, AW の求人 (状態は問わない))。history 付き。"""
+    if ids:
+        ls = read_ids(ids)
+    else:
+        ls = search([{"propertyName": P_STATUS, "operator": "EQ", "value": _end.ENDED},
+                     {"propertyName": "id_hrhakkaa", "operator": "HAS_PROPERTY"}])
+        ls += search([{"propertyName": "id_airwork", "operator": "HAS_PROPERTY"}])
+    uniq = {str(o["id"]): o for o in ls}
+    attach_history(list(uniq.values()))
+    vals = list(uniq.values())
+    ended = [o for o in vals if (o.get("properties") or {}).get(P_STATUS) == _end.ENDED
+             and media_of(o["properties"]) in ("HRハッカー", "AirWork")]
+    aw = [o for o in vals if (o.get("properties") or {}).get("id_airwork")
+          and media_of(o["properties"]) == "AirWork"]
+    return ended, aw
+
+
+def attach_history(listings: list) -> None:
     from scripts.job_application_sync import hs_paging
     by_id = {str(l["id"]): l for l in listings}
     ids = list(by_id)
@@ -126,7 +203,6 @@ def attach_history(listings: list) -> list:
             if str(o["id"]) in by_id:
                 by_id[str(o["id"])]["history"] = (o.get("propertiesWithHistory") or {}).get(P_STATUS) or []
         time.sleep(0.12)
-    return listings
 
 
 def listings_of_deals(deal_ids: list) -> list:
@@ -154,22 +230,26 @@ def write(ups: list) -> tuple[int, int]:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="公開終了の求人の掲載終了日を履歴で埋める")
+    ap = argparse.ArgumentParser(description="求人の掲載終了日・開始日を実際の日にそろえる")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--deal", action="append", default=[], help="この取引に付いた求人だけ")
     ap.add_argument("--examples", action="store_true", help="例を出す (求人名を含むので画面だけで使う)")
     a = ap.parse_args(argv)
     ids = listings_of_deals(a.deal) if a.deal else None
-    ls = attach_history(search_ended(ids))
-    today = _end.jst_today()
-    ups, c, ex = plan(ls, today)
-    print(f"=== backfill_listing_end_date ({'APPLY' if a.apply else 'dry-run'}) 公開終了 {len(ls)} 件 ===")
-    for (med, kind), n in sorted(c.items()):
-        print(f"  {med}\t{kind}\t{n}")
-    print(f"  書く予定 {len(ups)} 件")
+    ended, aw = load(ids)
+    ups, c, ex = plan(ended, aw, zip_firsts(), _end.jst_today())
+    print(f"=== backfill_listing_end_date ({'APPLY' if a.apply else 'dry-run'}) "
+          f"公開終了 {len(ended)} 件 / AirWork {len(aw)} 件 ===")
+    for (med, what, kind), n in sorted(c.items()):
+        print(f"  {med}\t{what}\t{kind}\t{n}")
+    print(f"  書く予定 {len(ups)} 件 (求人の数)")
     if a.examples:
-        for med, name, cur, new in ex:
-            print(f"  例 [{med}] {name} : {cur or '(空)'} → {new}")
+        seen = Counter()
+        for med, what, name, cur, new in ex:
+            k = (med, what, bool(cur), bool(new))
+            if seen[k] < 2:
+                seen[k] += 1
+                print(f"  例 [{med} {what}] {name} : {cur or '(空)'} → {new or '(空)'}")
     if a.apply and ups:
         ok, ng = write(ups)
         print(f"  書き込み OK={ok} NG={ng}")

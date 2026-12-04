@@ -58,3 +58,47 @@ def test_公開ページの確認で戻した求人は空():
     p = un.build_reopen_props({"kyuujin_status": "公開終了"}, "t")
     assert p["kyuujin_status"] == "公開中" and p[P] == ""
     assert un.build_end_props({"kyuujin_status": "公開中"}, "t")[P] == m.jst_today()
+
+
+# ---- 過去分の是正 (backfill_listing_end_date) ----
+from collections import Counter  # noqa: E402
+
+from scripts.job_application_sync import backfill_listing_end_date as bf  # noqa: E402
+
+
+def H(*pairs):
+    return [{"timestamp": t, "value": v} for t, v in pairs]
+
+
+def test_履歴から最後に公開終了になった日_日本時間():
+    h = H(("2026-11-02T10:30:00Z", "公開中"), ("2026-11-26T03:31:00Z", "公開終了"))
+    assert bf.ended_on(h) == "2026-11-26"
+    assert bf.ended_on(H(("2026-10-02T16:35:00Z", "公開中"), ("2026-10-02T16:36:00Z", "公開終了"))) == "2026-10-03"
+    assert bf.ended_on(H(("2026-09-11T14:53:00Z", "公開終了"))) is None   # 最初から公開終了
+    assert bf.first_open_on(h) == "2026-11-02"
+
+
+def L(hid, props, hist=()):
+    return {"id": hid, "properties": props, "history": list(hist)}
+
+
+def test_終了日_履歴なしの予定日は空にし_過去の日は残す():
+    c, ex = Counter(), []
+    assert bf.plan_end(L("1", {"id_hrhakkaa": "9", P: "2030-01-01"}), "2026-12-04", c, ex) == {P: ""}
+    assert bf.plan_end(L("2", {"id_hrhakkaa": "9", P: "2026-05-01"}), "2026-12-04", c, ex) == {}
+    assert bf.plan_end(L("3", {"id_hrhakkaa": "9", P: "2026-11-26"},
+                         H(("2026-11-02T10:30:00Z", "公開中"), ("2026-11-26T03:31:00Z", "公開終了"))),
+                       "2026-12-04", c, ex) == {}   # 同じなら書かない
+
+
+def test_開始日_ZIPが先_無ければ履歴_同じなら書かない():
+    c, ex = Counter(), []
+    p = {"id_airwork": "100", "airwork_account_login_id": "a"}
+    hist = H(("2026-08-01T00:00:00Z", "公開中"))
+    assert bf.plan_start(L("1", dict(p), hist), {("a", "100"): "2026-04-20"}, c, ex) == {
+        "koukai_kaishi_nichiji": bf.start_value("2026-04-20")}
+    assert bf.plan_start(L("1", dict(p), hist), {}, c, ex) == {
+        "koukai_kaishi_nichiji": bf.start_value("2026-08-01")}
+    same = dict(p, koukai_kaishi_nichiji="2026-08-01T00:00:00Z")
+    assert bf.plan_start(L("1", same, hist), {}, c, ex) == {}
+    assert bf.plan_start(L("1", dict(p)), {}, c, ex) == {}       # 取れない
