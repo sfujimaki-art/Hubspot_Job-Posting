@@ -58,7 +58,9 @@ SUMMARY = ["airwork_cost_last4w", "airwork_applications_last4w", "airwork_cpa_la
            "airwork_cost_last_week", "airwork_last_week_start", "airwork_cost_total"]
 PROP_REF = "id_airwork"
 PROP_LOGIN = "airwork_account_login_id"
-READ_PROPERTIES = [PROP_REF, PROP_LOGIN, PERF] + SUMMARY
+PROP_START = "koukai_kaishi_nichiji"      # 掲載開始日 (ZIP の初回掲載日時。2026-12-04)
+FIRST_POSTED_COL = "初回掲載日時"
+READ_PROPERTIES = [PROP_REF, PROP_LOGIN, PERF, PROP_START] + SUMMARY
 PROP_STATUS = "kyuujin_status"
 OPEN_STATUS = "公開中"
 DEFAULT_EMPTY_FILE = str(Path(__file__).resolve().parents[2] / "data" / "job_application_sync"
@@ -606,65 +608,144 @@ def _zero_rows_for(records, weeks_by_login, schema=1):
     return zeros, recs, len(ambiguous)
 
 
+def first_posted(directory):
+    """ZIP の CSV (all・sponsor) の「初回掲載日時」-> {(login_id, ref): "YYYY-MM-DD"} (いちばん早い日)。"""
+    root = Path(directory)
+    try:
+        manifest = json.loads((root / MANIFEST_NAME).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        manifest = {}
+    out = {}
+    for week_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        if week_from_dirname(week_dir.name) is None:
+            continue
+        for zpath in sorted(week_dir.glob("billing_*.zip")):
+            m = re.match(r"^billing_([0-9a-f]{8})_", zpath.name)
+            login = manifest.get(m.group(1)) if m else None
+            if not login:
+                continue
+            try:
+                texts = texts_from_zip(zpath)
+            except zipfile.BadZipFile:
+                continue
+            for kind in ("all", "sponsor"):
+                for row in csv.DictReader(io.StringIO(texts.get(kind) or "")):
+                    ref = (row.get("参照番号") or "").strip()
+                    d = DATE_RE.search(row.get(FIRST_POSTED_COL) or "")
+                    if not ref or not d:
+                        continue
+                    try:
+                        day = datetime.date(int(d.group(1)), int(d.group(2)), int(d.group(3))).isoformat()
+                    except ValueError:
+                        continue
+                    key = (login, ref)
+                    if key not in out or day < out[key]:
+                        out[key] = day
+    return out
+
+
+def start_props(props, day):
+    """掲載開始日 (koukai_kaishi_nichiji、日時型) に ZIP の初回掲載日を書く。同じなら {}。
+
+    HRハッカーの取り込みと同じく、その日の UTC 0 時のミリ秒で書く。
+    """
+    if not day or norm((props or {}).get(PROP_START))[:10] == day:
+        return {}
+    d = datetime.date.fromisoformat(day)
+    ms = int(datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    return {PROP_START: str(ms)}
+
+
+def existing_schema(props):
+    return ((parse_existing((props or {}).get(PERF)) or {}).get("schema_version")) or 1
+
+
 def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
-        empty_weeks=None, schema=1, new_summary=False):
+        empty_weeks=None, schema=1, new_summary=False, only_ids=None):
     """zero_fill=True で、受け取りが済んだ週に有料広告が無かった公開中の求人へ 0 を書く。
 
     empty_weeks: {login_id: {週}} (「その週は実績なし」と分かった週。ZIP が無い週)。
     schema=2: v2 で書く (all・sponsor・organic)。合計が合わない求人は書かない。
+    schema=1 でも、すでに v2 で入っている求人は v2 のまま更新する (v1 に戻さない。2026-12-04)。
+    only_ids: この LISTING の id だけ書く (取引を指定した試し書き)。
+    ZIP に「初回掲載日時」がある求人は koukai_kaishi_nichiji にも書く (2026-12-04 ユーザー決定)。
     """
-    bad_keys = set()
-    if schema == 2:
-        data, load_stats, bad_keys = load_dir(directory, schema=2)
-    else:
-        data, load_stats = load_dir(directory)
+    data1, load_stats = load_dir(directory)
+    data2, load_stats2, bad_keys = load_dir(directory, schema=2)
+    primary = data2 if schema == 2 else data1
+    firsts = first_posted(directory)
     if new_summary:
         hubspot.extra_props = list(NEW_SUMMARY)   # 要約の新しい2項目も読んで比べる
     captured_at = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    stats = collections.Counter(files=load_stats.get("files", 0), pairs=len(data))
-    errors = collections.Counter({k: v for k, v in load_stats.items()
+    stats = collections.Counter(files=load_stats.get("files", 0), pairs=len(primary))
+    errors = collections.Counter({k: v for k, v in (load_stats2 if schema == 2 else load_stats).items()
                                   if k in ("unknown_account", "bad_zip", "no_sponsor_csv",
                                            "missing_csv_kind", "sum_mismatch_rows",
                                            "sum_mismatch_keys") and v})
-    refs = sorted({ref for _, ref in data})
-    by_key = match_records(hubspot.find_by_refs(refs), data.keys()) if refs else {}
+    all_keys = set(data1) | set(data2) | set(bad_keys)
+    refs = sorted({ref for _, ref in all_keys})
+    by_key = match_records(hubspot.find_by_refs(refs), all_keys) if refs else {}
     zeros, zero_recs = {}, {}
     if zero_fill:
         weeks = collected_weeks(directory)
         for login, ws in (empty_weeks or {}).items():
             weeks.setdefault(login, set()).update(ws)
         if weeks:
-            zeros, zero_recs, amb = _zero_rows_for(hubspot.open_listings(sorted(weeks)), weeks,
-                                                   schema=schema)
+            zeros, zero_recs, amb = _zero_rows_for(hubspot.open_listings(sorted(weeks)), weeks)
             if amb:
                 errors["ambiguous_key_open"] += amb
+    only = {str(x) for x in only_ids} if only_ids is not None else None
     pending = []
-    for key in sorted(set(data) | set(zeros)):
-        if key in bad_keys:
-            continue      # 合計が合わない求人は 0 の行も含めて書かない
-        if key in data:
-            records = by_key.get(key, [])
+    for key in sorted(all_keys | set(zeros)):
+        records = by_key.get(key, [])
+        if key in primary or key in data1 or key in data2 or key in bad_keys:
             if not records:
-                stats["unmatched"] += 1
+                if key in primary:
+                    stats["unmatched"] += 1
                 continue
             if len(records) > 1:
-                errors["ambiguous_key"] += 1
+                if key in primary:
+                    errors["ambiguous_key"] += 1
                 continue
-            stats["matched"] += 1
-            record, real = records[0], list(data[key].values())
+            record = records[0]
         else:
-            record, real = zero_recs[key], []
+            record = zero_recs[key]
+        props = record.get("properties") or {}
+        target = 2 if schema == 2 or existing_schema(props) == 2 else 1
+        data = data2 if target == 2 else data1
+        if only is not None and str(record["id"]) not in only:
+            continue
+        if target == 2 and key in bad_keys:
+            if schema != 2:
+                errors["sum_mismatch_keys_v2_kept"] += 1
+            continue      # 合計が合わない求人は 0 の行も含めて書かない
         zrows = zeros.get(key, [])
-        wanted = plan_listing(key[1], record.get("properties") or {}, real, captured_at,
-                              zero_rows=zrows, schema=schema, new_summary=new_summary)
-        if wanted is None:
+        if target == 2:
+            zrows = [zero_row_v2(z["period_start"]) for z in zrows]
+        if key not in data and not zrows:
+            continue
+        if key in data:
+            stats["matched"] += 1
+            if target == 2 and schema != 2:
+                stats["kept_v2"] += 1
+        real = list(data.get(key, {}).values())
+        wanted = plan_listing(key[1], props, real, captured_at,
+                              zero_rows=zrows, schema=target, new_summary=new_summary)
+        extra = start_props(props, firsts.get(key)) if key in data else {}
+        if wanted is None and not extra:
             stats["skipped_same"] += 1
             continue
+        wanted = dict(wanted or {}, **extra)
+        if extra:
+            stats["start_date"] += 1
         if limit is not None and stats["to_write"] >= limit:
             continue
         stats["to_write"] += 1
         if key not in data:
             stats["zero_filled"] += 1
+        if PERF in wanted and any((r or {}).get("no_paid_ads")
+                                  for r in json.loads(wanted[PERF]).get("rows", [])):
+            stats["with_no_paid_ads"] += 1
         pending.append({"id": record["id"], "properties": wanted})
     if apply:
         for index in range(0, len(pending), BATCH):
@@ -678,8 +759,20 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
             "unmatched": stats["unmatched"], "to_write": stats["to_write"],
             "written": stats["written"], "skipped_same": stats["skipped_same"],
             "zero_fill_listings": len(zeros), "zero_filled_to_write": stats["zero_filled"],
+            "kept_v2": stats["kept_v2"], "start_date_to_write": stats["start_date"],
+            "with_no_paid_ads": stats["with_no_paid_ads"],
             "errors": dict(errors),
             "listing_ids": [item["id"] for item in pending] if limit is not None else None}
+
+
+def listings_of_deals(hubspot, deal_ids):
+    """取引に付いた LISTING の id。"""
+    response = hubspot.call("POST", f"/crm/v4/associations/deals/{LISTINGS}/batch/read",
+                            {"inputs": [{"id": str(d)} for d in deal_ids]})
+    if response.status_code not in (200, 207):
+        raise RuntimeError("hubspot_assoc_failed_%d" % response.status_code)
+    return sorted({str(t["toObjectId"]) for r in response.json().get("results", [])
+                   for t in r.get("to", [])})
 
 
 def main(argv=None):
@@ -697,6 +790,8 @@ def main(argv=None):
                         help="書く形 (既定 1。2 は HR_HR が v2 を読めるようになってから)")
     parser.add_argument("--new-summary", action="store_true",
                         help="要約の新しい2項目も書く (HubSpot に項目を作ってから。--schema 2 のときだけ)")
+    parser.add_argument("--deal", action="append", default=[],
+                        help="この取引に付いた求人だけ書く (試し書き)")
     args = parser.parse_args(argv)
     if args.new_summary and args.schema != 2:
         parser.error("--new-summary は --schema 2 のときだけ")
@@ -710,10 +805,12 @@ def main(argv=None):
         print(json.dumps({"error": "missing_hubspot_token"}))
         return 1
     try:
-        summary = run(HubSpotClient(token), args.dir, apply=args.apply, limit=args.limit,
+        client = HubSpotClient(token)
+        only = listings_of_deals(client, args.deal) if args.deal else None
+        summary = run(client, args.dir, apply=args.apply, limit=args.limit,
                       zero_fill=not args.no_zero_fill,
                       empty_weeks=load_empty_weeks(args.empty_file),
-                      schema=args.schema, new_summary=args.new_summary)
+                      schema=args.schema, new_summary=args.new_summary, only_ids=only)
     except RuntimeError as error:
         print(json.dumps({"error": str(error)}))
         return 1
