@@ -41,9 +41,11 @@ if str(REPO) not in sys.path:
 
 try:  # パッケージ実行 / スクリプト直実行の両対応
     from . import listing_stage as _stage
+    from . import listing_end_date as _end
     from . import private_log as plog
 except ImportError:  # pragma: no cover
     import listing_stage as _stage  # type: ignore
+    import listing_end_date as _end  # type: ignore
     import private_log as plog  # type: ignore
 
 BASE = "https://api.hubapi.com"
@@ -124,6 +126,7 @@ def build_hrh_end_props(existing_props: dict, now_iso: str, source: str) -> dict
         PROP_FILENAME: source,
     }
     p.update(_stage.stage_props("公開終了", (existing_props or {}).get("hs_pipeline_stage")))
+    p.update(_end.end_date_props("公開終了", (existing_props or {}).get(PROP_KYUUJIN_STATUS)))
     return p
 
 
@@ -136,6 +139,7 @@ def build_aw_end_props(existing_props: dict, now_iso: str, source: str) -> dict:
         PROP_FILENAME: source,
     }
     p.update(_stage.stage_props("公開終了", (existing_props or {}).get("hs_pipeline_stage")))
+    p.update(_end.end_date_props("公開終了", (existing_props or {}).get(PROP_KYUUJIN_STATUS)))
     return p
 
 
