@@ -51,10 +51,12 @@ from dotenv import load_dotenv
 
 try:  # パッケージ実行/スクリプト直実行の両対応 (CIは直実行)
     from . import listing_stage as _stage
+    from . import listing_end_date as _end
     from . import map_address as _addr
     from . import private_log as plog
 except ImportError:  # pragma: no cover
     import listing_stage as _stage  # type: ignore
+    import listing_end_date as _end  # type: ignore
     import map_address as _addr  # type: ignore
     import private_log as plog  # type: ignore
 
@@ -467,6 +469,9 @@ def build_update_props(row: dict, existing_props: dict, today_iso: str,
         # が1,083件溜まっていた。選考進行中/採用決定は人の領域なので保護。
         p.update(_stage.stage_props(
             normalized, (existing_props or {}).get("hs_pipeline_stage")))
+        # 掲載終了日 = 実際に公開終了になった日 (2026-12-04)。公開中に戻れば空にする
+        p.update(_end.end_date_props(
+            normalized, (existing_props or {}).get(PROP_HS_KYUUJIN_STATUS)))
 
     # 同期管理列
     p[PROP_SAISHUU_CSV_BI] = today_iso

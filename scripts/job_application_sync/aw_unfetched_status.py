@@ -56,6 +56,7 @@ if str(REPO) not in sys.path:
 from scripts.job_application_sync import aw_listing_images as _im  # noqa: E402
 from scripts.job_application_sync import end_vanished_listings as _ev  # noqa: E402
 from scripts.job_application_sync import listing_stage as _stage  # noqa: E402
+from scripts.job_application_sync import listing_end_date as _end  # noqa: E402
 from scripts.job_application_sync.fetchers.aw_pace import _file_lock  # noqa: E402
 
 BASE = "https://api.hubapi.com"
@@ -259,6 +260,7 @@ def build_reopen_props(existing: dict, now_iso: str) -> dict:
     """公開ページが開けた求人を公開中に戻す。検出フラグ・媒体原ステータスは触らない。"""
     p = {PROP_STATUS: "公開中", PROP_SYNCED: now_iso, PROP_FILENAME: SOURCE_MARK}
     p.update(_stage.stage_props("公開中", (existing or {}).get(PROP_STAGE)))
+    p.update(_end.end_date_props("公開中", (existing or {}).get(PROP_STATUS)))   # 掲載終了日を空に
     return p
 
 
