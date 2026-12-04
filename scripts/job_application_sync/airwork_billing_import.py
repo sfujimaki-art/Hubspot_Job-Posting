@@ -574,6 +574,18 @@ class HubSpotClient:
                     break
         return found
 
+    def read_ids(self, ids):
+        """id の LISTING (100 件ずつ)。"""
+        found = []
+        for index in range(0, len(ids), BATCH):
+            response = self.call("POST", f"/crm/v3/objects/{LISTINGS}/batch/read",
+                                 {"inputs": [{"id": x} for x in ids[index:index + BATCH]],
+                                  "properties": READ_PROPERTIES})
+            if response.status_code not in (200, 207):
+                raise RuntimeError("hubspot_read_failed_%d" % response.status_code)
+            found.extend(response.json().get("results", []))
+        return found
+
     def batch_update(self, inputs):
         response = self.call("POST", f"/crm/v3/objects/{LISTINGS}/batch/update", {"inputs": inputs})
         if response.status_code == 207:
@@ -747,6 +759,32 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
                                   for r in json.loads(wanted[PERF]).get("rows", [])):
             stats["with_no_paid_ads"] += 1
         pending.append({"id": record["id"], "properties": wanted})
+    if schema == 2 and only is not None and hasattr(hubspot, "read_ids"):
+        # 取引を指定して v2 で書くとき、今回の ZIP に実績が無い v1 の求人 (公開終了で 0 の週だけ等) も
+        # v2 に作り直す (2026-12-04 ユーザー指示「この 86 件を v2 で書いて」)。
+        # ZIP がある週の 0 の行は ZIP どおり合計・有料・無料とも 0 にし、それ以外の週は上の数を sponsored へ。
+        done = {str(p["id"]) for p in pending}
+        weeks = collected_weeks(directory)
+        for record in hubspot.read_ids(sorted(only - done)):
+            props = record.get("properties") or {}
+            existing = parse_existing(props.get(PERF))
+            if not existing or existing_schema(props) == 2:
+                continue
+            key = ((props.get(PROP_LOGIN) or "").strip(), (props.get(PROP_REF) or "").strip())
+            if key in bad_keys:
+                continue
+            have = weeks.get(key[0], set())
+            redo = [zero_row_v2(r["period_start"]) for r in existing.get("rows", [])
+                    if isinstance(r, dict) and r.get("no_paid_ads") and r.get("period_start") in have]
+            wanted = plan_listing(key[1], props, redo, captured_at, schema=2, new_summary=new_summary)
+            if wanted is None:
+                stats["skipped_same"] += 1
+                continue
+            stats["to_write"] += 1
+            stats["converted_v1"] += 1
+            if any((r or {}).get("no_paid_ads") for r in json.loads(wanted[PERF]).get("rows", [])):
+                stats["with_no_paid_ads"] += 1
+            pending.append({"id": record["id"], "properties": wanted})
     if apply:
         for index in range(0, len(pending), BATCH):
             chunk = pending[index:index + BATCH]
@@ -760,6 +798,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
             "written": stats["written"], "skipped_same": stats["skipped_same"],
             "zero_fill_listings": len(zeros), "zero_filled_to_write": stats["zero_filled"],
             "kept_v2": stats["kept_v2"], "start_date_to_write": stats["start_date"],
+            "converted_v1": stats["converted_v1"],
             "with_no_paid_ads": stats["with_no_paid_ads"],
             "errors": dict(errors),
             "listing_ids": [item["id"] for item in pending] if limit is not None else None}

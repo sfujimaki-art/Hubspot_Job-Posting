@@ -85,3 +85,29 @@ def test_no_paid_adsを含む求人を数える(tmp_path):
     hub = FakeHub([rec("1", "100", LOGIN_A)])
     out = imp.run(hub, tmp_path, apply=False, schema=2)
     assert out["with_no_paid_ads"] == 1
+
+
+class ReadHub(FakeHub):
+    def read_ids(self, ids):
+        return [r for r in self.records if r["id"] in set(ids)]
+
+
+def test_取引を指定したv2では_実績の無いv1の求人もv2に作り直す(tmp_path):
+    make_zip(tmp_path, [line("200", 10, "100")], [line("200", 10, "100")], [])
+    v1 = json.dumps({"schema_version": 1, "source": "airwork", "job_id": "100", "captured_at": "x",
+                     "rows": [{"period_start": "2025-05-05", "period_end": "2025-05-11", "impressions": 0,
+                               "clicks": 0, "applications": 0, "cost_yen": 0, "no_paid_ads": True},
+                              {"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": 5,
+                               "clicks": 1, "applications": 0, "cost_yen": 50}]})
+    hub = ReadHub([rec("1", "100", LOGIN_A, v1), rec("2", "200", LOGIN_A), rec("3", "300", LOGIN_A)])
+    out = imp.run(hub, tmp_path, apply=True, schema=2, only_ids=["1", "2", "3"])
+    assert out["converted_v1"] == 1 and out["written"] == 2      # 3 は値なし = 飛ばす
+    perf, _ = perf_of(hub, "1")
+    rows = {r["period_start"]: r for r in perf["rows"]}
+    assert perf["schema_version"] == 2
+    assert rows["2025-05-05"]["impressions"] == 0 and rows["2025-05-05"]["organic"]["impressions"] == 0
+    assert rows["2025-04-28"]["impressions"] is None and rows["2025-04-28"]["sponsored"]["cost_yen"] == 50
+    hub.records[0]["properties"].update(perf_of(hub, "1")[1])
+    hub.records[1]["properties"].update(perf_of(hub, "2")[1])
+    hub.written.clear()
+    assert imp.run(hub, tmp_path, apply=True, schema=2, only_ids=["1", "2", "3"])["to_write"] == 0
