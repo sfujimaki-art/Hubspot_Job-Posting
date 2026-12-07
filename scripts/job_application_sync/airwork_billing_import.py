@@ -251,6 +251,28 @@ def week_from_dirname(name):
     return start.isoformat(), (start + datetime.timedelta(days=6)).isoformat()
 
 
+PROD_FIRST_WEEK = "2026-10-05"   # 本番の置き場で取り込む最も古い週 (2026-12-07)
+
+
+def _is_prod_dir(directory):
+    try:
+        return Path(directory).resolve() == Path(DEFAULT_DIR).resolve()
+    except OSError:
+        return False
+
+
+def _drop_old_weeks(data):
+    """本番の置き場に入り込んだ 10/05 より前の週 (過去分の作成のファイル) を取り込まない。"""
+    dropped = 0
+    for key in list(data):
+        for start in [s for s in data[key] if s < PROD_FIRST_WEEK]:
+            del data[key][start]
+            dropped += 1
+        if not data[key]:
+            del data[key]
+    return dropped
+
+
 def load_dir(directory, schema=1):
     """-> ({(login_id, ref): {period_start: row}}, stats).
 
@@ -339,6 +361,13 @@ def _load_dir_v2(directory):
     for key in bad_keys:
         out.pop(key, None)
     return out, stats, bad_keys
+
+
+def _collected(directory):
+    weeks = collected_weeks(directory)
+    if _is_prod_dir(directory):
+        weeks = {k: {w for w in v if w >= PROD_FIRST_WEEK} for k, v in weeks.items()}
+    return weeks
 
 
 def collected_weeks(directory):
@@ -713,6 +742,9 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
     """
     data1, load_stats = load_dir(directory)
     data2, load_stats2, bad_keys = load_dir(directory, schema=2)
+    old_rows = 0
+    if _is_prod_dir(directory):
+        old_rows = _drop_old_weeks(data1) + _drop_old_weeks(data2)
     primary = data2 if schema == 2 else data1
     firsts = first_posted(directory)
     if new_summary:
@@ -728,7 +760,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
     by_key = match_records(hubspot.find_by_refs(refs), all_keys) if refs else {}
     zeros, zero_recs = {}, {}
     if zero_fill:
-        weeks = collected_weeks(directory)
+        weeks = _collected(directory)
         for login, ws in (empty_weeks or {}).items():
             weeks.setdefault(login, set()).update(ws)
         if weeks:
@@ -799,7 +831,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
         # 取引を指定して v2 で書くとき、今回の ZIP に実績が無い v1 の求人 (公開終了で 0 の週だけ等) も
         # v2 に作り直す (2026-12-04 ユーザー指示「この 86 件を v2 で書いて」)。
         # ZIP がある週の 0 の行は ZIP どおり合計・有料・無料とも 0 にし、それ以外の週は上の数を sponsored へ。
-        weeks = collected_weeks(directory)
+        weeks = _collected(directory)
         for record in rest:
             props = record.get("properties") or {}
             existing = parse_existing(props.get(PERF))
@@ -837,7 +869,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
             "zero_fill_listings": len(zeros), "zero_filled_to_write": stats["zero_filled"],
             "kept_v2": stats["kept_v2"], "start_date_to_write": stats["start_date"],
             "converted_v1": stats["converted_v1"], "repaired_v2_cost": stats["repaired_v2_cost"],
-            "with_no_paid_ads": stats["with_no_paid_ads"],
+            "with_no_paid_ads": stats["with_no_paid_ads"], "old_week_rows_ignored": old_rows,
             "errors": dict(errors),
             "listing_ids": [item["id"] for item in pending] if limit is not None else None}
 
