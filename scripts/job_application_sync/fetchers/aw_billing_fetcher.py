@@ -70,6 +70,18 @@ BTN_DOWNLOAD = "ダウンロード"
 MSG_NO_DATA = "データがありません"
 
 DEFAULT_OUT_DIR = Path.home() / "airwork-exports" / "billing"
+# 本番の置き場に保存する最も古い週 (2026-12-07)。過去分の作成 (billing_backfill) が AirWork に作った
+# 古い週のファイルを、本番の受け取りが「別の週のファイル」として拾って取り込みに回したため。
+# これより前の週のファイルは、本番の置き場には保存しない (過去分は別の置き場で扱う)。
+PROD_FIRST_WEEK = date(2026, 10, 5)
+
+
+def _refuse_old_week(out_dir: Path, start: date) -> bool:
+    try:
+        prod = Path(out_dir).resolve() == DEFAULT_OUT_DIR.resolve()
+    except OSError:
+        prod = False
+    return prod and start < PROD_FIRST_WEEK
 MANIFEST_NAME = "billing_manifest.json"
 
 # 期間入力欄: 値が `2025/5/2 - 2025/5/31` の形
@@ -437,6 +449,8 @@ async def _download_ready(page, out_dir: Path, login_id: str):
     if period is None:
         raise RuntimeError("ZIP 名から期間を読めない")
     start = period[0]
+    if _refuse_old_week(out_dir, start):
+        raise AWNotReadyError(f"古い週のファイル (週 {start.isoformat()}) は本番の置き場に保存しない")
     dest = saved_zip_path(out_dir, login_id, start)
     dest.parent.mkdir(parents=True, exist_ok=True)
     await dl.save_as(str(dest))
