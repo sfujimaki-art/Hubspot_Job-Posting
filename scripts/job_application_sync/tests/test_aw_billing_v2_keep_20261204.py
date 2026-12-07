@@ -111,3 +111,28 @@ def test_取引を指定したv2では_実績の無いv1の求人もv2に作り�
     hub.records[1]["properties"].update(perf_of(hub, "2")[1])
     hub.written.clear()
     assert imp.run(hub, tmp_path, apply=True, schema=2, only_ids=["1", "2", "3"])["to_write"] == 0
+
+
+class PerfHub(FakeHub):
+    def listings_with_perf(self):
+        return [r for r in self.records if (r.get("properties") or {}).get("airwork_weekly_perf")]
+
+
+def test_全件の切り替えでは_取引を絞らなくても実績の無いv1の求人をv2に作り直す(tmp_path):
+    """2026-12-07: --schema 2 --convert-v1 で、今回の ZIP に無い版1の求人も全部 v2 にする。"""
+    make_zip(tmp_path, [line("200", 10, "100")], [line("200", 10, "100")], [])
+    v1 = json.dumps({"schema_version": 1, "source": "airwork", "job_id": "100", "captured_at": "x",
+                     "rows": [{"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": 5,
+                               "clicks": 1, "applications": 0, "cost_yen": 50}]})
+    hub = PerfHub([rec("1", "100", LOGIN_A, v1), rec("2", "200", LOGIN_A), rec("3", "300", LOGIN_A, v2_perf())])
+    assert imp.run(hub, tmp_path, apply=False, schema=2)["converted_v1"] == 0     # 指定しなければ作り直さない
+    out = imp.run(hub, tmp_path, apply=True, schema=2, convert_v1=True)
+    assert out["converted_v1"] == 1 and sorted(w["id"] for w in hub.written) == ["1", "2"]
+    perf, _ = perf_of(hub, "1")
+    row = perf["rows"][0]
+    assert perf["schema_version"] == 2 and row["impressions"] is None and row["organic"] is None
+    assert row["sponsored"]["cost_yen"] == 50
+    for i in (0, 1):
+        hub.records[i]["properties"].update(perf_of(hub, hub.records[i]["id"])[1])
+    hub.written.clear()
+    assert imp.run(hub, tmp_path, apply=True, schema=2, convert_v1=True)["to_write"] == 0

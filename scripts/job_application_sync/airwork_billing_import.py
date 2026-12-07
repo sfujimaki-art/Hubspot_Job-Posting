@@ -586,6 +586,26 @@ class HubSpotClient:
             found.extend(response.json().get("results", []))
         return found
 
+    def listings_with_perf(self):
+        """airwork_weekly_perf が入っている AirWork の LISTING 全部 (版1の作り直し用)。"""
+        found, after = [], None
+        while True:
+            body = {"filterGroups": [{"filters": [
+                {"propertyName": PROP_REF, "operator": "HAS_PROPERTY"},
+                {"propertyName": PERF, "operator": "HAS_PROPERTY"}]}],
+                "properties": READ_PROPERTIES, "limit": 100,
+                "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}]}
+            if after:
+                body["after"] = after
+            response = self.call("POST", f"/crm/v3/objects/{LISTINGS}/search", body)
+            if response.status_code != 200:
+                raise RuntimeError("hubspot_search_failed_%d" % response.status_code)
+            data = response.json()
+            found.extend(data.get("results", []))
+            after = ((data.get("paging") or {}).get("next") or {}).get("after")
+            if not after:
+                return found
+
     def batch_update(self, inputs):
         response = self.call("POST", f"/crm/v3/objects/{LISTINGS}/batch/update", {"inputs": inputs})
         if response.status_code == 207:
@@ -673,13 +693,15 @@ def existing_schema(props):
 
 
 def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
-        empty_weeks=None, schema=1, new_summary=False, only_ids=None):
+        empty_weeks=None, schema=1, new_summary=False, only_ids=None, convert_v1=False):
     """zero_fill=True で、受け取りが済んだ週に有料広告が無かった公開中の求人へ 0 を書く。
 
     empty_weeks: {login_id: {週}} (「その週は実績なし」と分かった週。ZIP が無い週)。
     schema=2: v2 で書く (all・sponsor・organic)。合計が合わない求人は書かない。
     schema=1 でも、すでに v2 で入っている求人は v2 のまま更新する (v1 に戻さない。2026-12-04)。
     only_ids: この LISTING の id だけ書く (取引を指定した試し書き)。
+    convert_v1: schema=2 で、今回の ZIP に実績の無い版1の求人も全部 v2 に作り直す
+        (2026-12-07 ユーザー依頼「全件 schema_version 2 に切り替え」。一回限りの切り替え用)。
     ZIP に「初回掲載日時」がある求人は koukai_kaishi_nichiji にも書く (2026-12-04 ユーザー決定)。
     """
     data1, load_stats = load_dir(directory)
@@ -759,13 +781,19 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
                                   for r in json.loads(wanted[PERF]).get("rows", [])):
             stats["with_no_paid_ads"] += 1
         pending.append({"id": record["id"], "properties": wanted})
+    rest = None
     if schema == 2 and only is not None and hasattr(hubspot, "read_ids"):
+        done = {str(p["id"]) for p in pending}
+        rest = hubspot.read_ids(sorted(only - done))
+    elif schema == 2 and convert_v1:
+        done = {str(p["id"]) for p in pending}
+        rest = [r for r in hubspot.listings_with_perf() if str(r["id"]) not in done]
+    if rest is not None:
         # 取引を指定して v2 で書くとき、今回の ZIP に実績が無い v1 の求人 (公開終了で 0 の週だけ等) も
         # v2 に作り直す (2026-12-04 ユーザー指示「この 86 件を v2 で書いて」)。
         # ZIP がある週の 0 の行は ZIP どおり合計・有料・無料とも 0 にし、それ以外の週は上の数を sponsored へ。
-        done = {str(p["id"]) for p in pending}
         weeks = collected_weeks(directory)
-        for record in hubspot.read_ids(sorted(only - done)):
+        for record in rest:
             props = record.get("properties") or {}
             existing = parse_existing(props.get(PERF))
             if not existing or existing_schema(props) == 2:
@@ -831,7 +859,11 @@ def main(argv=None):
                         help="要約の新しい2項目も書く (HubSpot に項目を作ってから。--schema 2 のときだけ)")
     parser.add_argument("--deal", action="append", default=[],
                         help="この取引に付いた求人だけ書く (試し書き)")
+    parser.add_argument("--convert-v1", action="store_true",
+                        help="今回の ZIP に実績の無い版1の求人も v2 に作り直す (--schema 2 のときだけ。一回限り)")
     args = parser.parse_args(argv)
+    if args.convert_v1 and args.schema != 2:
+        parser.error("--convert-v1 は --schema 2 のときだけ")
     if args.new_summary and args.schema != 2:
         parser.error("--new-summary は --schema 2 のときだけ")
     try:
@@ -849,7 +881,8 @@ def main(argv=None):
         summary = run(client, args.dir, apply=args.apply, limit=args.limit,
                       zero_fill=not args.no_zero_fill,
                       empty_weeks=load_empty_weeks(args.empty_file),
-                      schema=args.schema, new_summary=args.new_summary, only_ids=only)
+                      schema=args.schema, new_summary=args.new_summary, only_ids=only,
+                      convert_v1=args.convert_v1)
     except RuntimeError as error:
         print(json.dumps({"error": str(error)}))
         return 1
