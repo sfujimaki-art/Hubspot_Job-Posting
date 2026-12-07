@@ -109,9 +109,10 @@ def test_v2_upgrades_existing_v1_rows_and_replaces_weeks_with_csv(tmp_path):
     imp.run(hub, tmp_path, apply=True, schema=2)
     perf, _ = written_perf(hub, "1")
     old, new = perf["rows"]
-    # ZIP の無い v1 の週: 上の数は sponsored へ移し、上の数と organic は null (2026-12-04 指示)
+    # ZIP の無い v1 の週: 上の数は sponsored へ移し、上の数と organic は null (2026-12-04 指示)。
+    # 課金だけは上にも入れる (無料は 0 円なので 合計 = 有料。2026-12-07)
     assert old == {"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": None,
-                   "clicks": None, "apply_starts": None, "applications": None, "cost_yen": None,
+                   "clicks": None, "apply_starts": None, "applications": None, "cost_yen": 100,
                    "sponsored": {"impressions": 5, "clicks": 1, "apply_starts": None,
                                  "applications": 0, "cost_yen": 100},
                    "organic": None}

@@ -216,12 +216,19 @@ def upgrade_row(row):
 
     v1 は有料 (sponsor CSV) の数だけなので、上の数を sponsored に移し、上の数 (合計) と
     organic は null にする (2026-12-04 ユーザー指示)。応募開始数は v1 に無いので null。
+    ただし課金だけは上にも入れる (無料の課金は 0 円なので 合計 = 有料。HR_HR は上の cost_yen
+    だけを読む。2026-12-07 HR_HR 担当からの依頼)。
+    すでに v2 で、上の課金が null・organic が null (この関数で作り直した週) なら課金を埋める。
     その週の ZIP を読み直せる場合は、merge_rows で ZIP から作った行に置き換わる。
     """
     if "apply_starts" in row:
+        sp = row.get("sponsored") or {}
+        if row.get("cost_yen") is None and row.get("organic") is None and sp.get("cost_yen") is not None:
+            return dict(row, cost_yen=sp["cost_yen"])
         return row
     out = {k: row.get(k) for k in ("period_start", "period_end")}
     out.update({k: None for k, _ in V2_FIELDS})
+    out["cost_yen"] = row.get("cost_yen")
     out["sponsored"] = {k: row.get(k) for k, _ in V2_FIELDS}   # apply_starts は None
     out["organic"] = None
     if "no_paid_ads" in row:
@@ -796,8 +803,11 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
         for record in rest:
             props = record.get("properties") or {}
             existing = parse_existing(props.get(PERF))
-            if not existing or existing_schema(props) == 2:
+            if not existing:
                 continue
+            if existing_schema(props) == 2 and all(
+                    upgrade_row(r) == r for r in existing.get("rows", []) if isinstance(r, dict)):
+                continue          # 版2で直すところも無い
             key = ((props.get(PROP_LOGIN) or "").strip(), (props.get(PROP_REF) or "").strip())
             if key in bad_keys:
                 continue
@@ -809,7 +819,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
                 stats["skipped_same"] += 1
                 continue
             stats["to_write"] += 1
-            stats["converted_v1"] += 1
+            stats["converted_v1" if existing_schema(props) == 1 else "repaired_v2_cost"] += 1
             if any((r or {}).get("no_paid_ads") for r in json.loads(wanted[PERF]).get("rows", [])):
                 stats["with_no_paid_ads"] += 1
             pending.append({"id": record["id"], "properties": wanted})
@@ -826,7 +836,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
             "written": stats["written"], "skipped_same": stats["skipped_same"],
             "zero_fill_listings": len(zeros), "zero_filled_to_write": stats["zero_filled"],
             "kept_v2": stats["kept_v2"], "start_date_to_write": stats["start_date"],
-            "converted_v1": stats["converted_v1"],
+            "converted_v1": stats["converted_v1"], "repaired_v2_cost": stats["repaired_v2_cost"],
             "with_no_paid_ads": stats["with_no_paid_ads"],
             "errors": dict(errors),
             "listing_ids": [item["id"] for item in pending] if limit is not None else None}

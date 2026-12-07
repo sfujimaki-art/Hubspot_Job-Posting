@@ -136,3 +136,27 @@ def test_全件の切り替えでは_取引を絞らなくても実績の無いv
         hub.records[i]["properties"].update(perf_of(hub, hub.records[i]["id"])[1])
     hub.written.clear()
     assert imp.run(hub, tmp_path, apply=True, schema=2, convert_v1=True)["to_write"] == 0
+
+
+def test_作り直した週は上の課金を入れ_版2で課金が空の週も埋める(tmp_path):
+    """2026-12-07: HR_HR は行の上の cost_yen だけを読む。作り直した週も課金が消えないように。"""
+    make_zip(tmp_path, [line("200", 10, "100")], [line("200", 10, "100")], [])
+    v1 = json.dumps({"schema_version": 1, "source": "airwork", "job_id": "100", "captured_at": "x",
+                     "rows": [{"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": 5,
+                               "clicks": 1, "applications": 0, "cost_yen": 50}]})
+    hole = {"period_start": "2025-04-28", "period_end": "2025-05-04", "impressions": None, "clicks": None,
+            "apply_starts": None, "applications": None, "cost_yen": None, "organic": None,
+            "sponsored": {"impressions": 5, "clicks": 1, "apply_starts": None, "applications": 0, "cost_yen": 70}}
+    v2 = json.dumps({"schema_version": 2, "source": "airwork", "job_id": "300", "captured_at": "x",
+                     "basis": "total", "rows": [hole]})
+    hub = PerfHub([rec("1", "100", LOGIN_A, v1), rec("3", "300", LOGIN_A, v2)])
+    out = imp.run(hub, tmp_path, apply=True, schema=2, convert_v1=True)
+    assert out["converted_v1"] == 1 and out["repaired_v2_cost"] == 1
+    r1 = perf_of(hub, "1")[0]["rows"][0]
+    r3 = perf_of(hub, "3")[0]["rows"][0]
+    assert r1["cost_yen"] == 50 and r1["impressions"] is None and r1["organic"] is None
+    assert r3["cost_yen"] == 70 and r3["sponsored"]["cost_yen"] == 70
+    for r in hub.records:
+        r["properties"].update(perf_of(hub, r["id"])[1])
+    hub.written.clear()
+    assert imp.run(hub, tmp_path, apply=True, schema=2, convert_v1=True)["to_write"] == 0
