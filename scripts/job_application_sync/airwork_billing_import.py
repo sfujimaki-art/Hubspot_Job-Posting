@@ -273,6 +273,38 @@ def _drop_old_weeks(data):
     return dropped
 
 
+def _drop_weeks_from(data, cutoff):
+    """cutoff の週とそれより新しい週を取り込まない (過去分の置き場から古い週だけ入れるとき。2026-12-08)。"""
+    dropped = 0
+    for key in list(data):
+        for start in [s for s in data[key] if s >= cutoff]:
+            del data[key][start]
+            dropped += 1
+        if not data[key]:
+            del data[key]
+    return dropped
+
+
+def first_posted_all(directory, extra_dirs=()):
+    """first_posted を複数の置き場で合わせ、いちばん早い日を返す (2026-12-08)。
+
+    本番の置き場と過去分の置き場で初回掲載日がずれる求人を、遅い日で上書きしないため。
+    """
+    out = first_posted(directory)
+    for extra in extra_dirs or ():
+        if not extra or not Path(extra).is_dir():
+            continue
+        for key, day in first_posted(extra).items():
+            if key not in out or day < out[key]:
+                out[key] = day
+    return out
+
+
+def extra_first_dirs_from_env():
+    raw = os.environ.get("AW_FIRST_POSTED_EXTRA_DIRS", "")
+    return [os.path.expanduser(p.strip()) for p in raw.split(os.pathsep) if p.strip()]
+
+
 def load_dir(directory, schema=1):
     """-> ({(login_id, ref): {period_start: row}}, stats).
 
@@ -729,7 +761,8 @@ def existing_schema(props):
 
 
 def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
-        empty_weeks=None, schema=1, new_summary=False, only_ids=None, convert_v1=False):
+        empty_weeks=None, schema=1, new_summary=False, only_ids=None, convert_v1=False,
+        first_dirs=(), before_week=None):
     """zero_fill=True で、受け取りが済んだ週に有料広告が無かった公開中の求人へ 0 を書く。
 
     empty_weeks: {login_id: {週}} (「その週は実績なし」と分かった週。ZIP が無い週)。
@@ -739,14 +772,19 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
     convert_v1: schema=2 で、今回の ZIP に実績の無い版1の求人も全部 v2 に作り直す
         (2026-12-07 ユーザー依頼「全件 schema_version 2 に切り替え」。一回限りの切り替え用)。
     ZIP に「初回掲載日時」がある求人は koukai_kaishi_nichiji にも書く (2026-12-04 ユーザー決定)。
+    first_dirs: 初回掲載日を合わせて見るほかの置き場 (いちばん早い日を使う。2026-12-08)。
+    before_week: この週とそれより新しい週は取り込まない (過去分の置き場から入れるとき。2026-12-08)。
     """
     data1, load_stats = load_dir(directory)
     data2, load_stats2, bad_keys = load_dir(directory, schema=2)
     old_rows = 0
     if _is_prod_dir(directory):
         old_rows = _drop_old_weeks(data1) + _drop_old_weeks(data2)
+    new_rows_dropped = 0
+    if before_week:
+        new_rows_dropped = _drop_weeks_from(data1, before_week) + _drop_weeks_from(data2, before_week)
     primary = data2 if schema == 2 else data1
-    firsts = first_posted(directory)
+    firsts = first_posted_all(directory, first_dirs)
     if new_summary:
         hubspot.extra_props = list(NEW_SUMMARY)   # 要約の新しい2項目も読んで比べる
     captured_at = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -870,6 +908,7 @@ def run(hubspot, directory, apply=False, limit=None, now=None, zero_fill=False,
             "kept_v2": stats["kept_v2"], "start_date_to_write": stats["start_date"],
             "converted_v1": stats["converted_v1"], "repaired_v2_cost": stats["repaired_v2_cost"],
             "with_no_paid_ads": stats["with_no_paid_ads"], "old_week_rows_ignored": old_rows,
+            "new_week_rows_ignored": new_rows_dropped,
             "errors": dict(errors),
             "listing_ids": [item["id"] for item in pending] if limit is not None else None}
 
@@ -903,6 +942,10 @@ def main(argv=None):
                         help="この取引に付いた求人だけ書く (試し書き)")
     parser.add_argument("--convert-v1", action="store_true",
                         help="今回の ZIP に実績の無い版1の求人も v2 に作り直す (--schema 2 のときだけ。一回限り)")
+    parser.add_argument("--also-first-posted", action="append", default=None,
+                        help="初回掲載日を合わせて見るほかの置き場 (早い日を使う)。"
+                             "既定は環境変数 AW_FIRST_POSTED_EXTRA_DIRS")
+    parser.add_argument("--before-week", help="この週 (YYYY-MM-DD) とそれより新しい週は取り込まない")
     args = parser.parse_args(argv)
     if args.convert_v1 and args.schema != 2:
         parser.error("--convert-v1 は --schema 2 のときだけ")
@@ -924,7 +967,10 @@ def main(argv=None):
                       zero_fill=not args.no_zero_fill,
                       empty_weeks=load_empty_weeks(args.empty_file),
                       schema=args.schema, new_summary=args.new_summary, only_ids=only,
-                      convert_v1=args.convert_v1)
+                      convert_v1=args.convert_v1,
+                      first_dirs=(args.also_first_posted if args.also_first_posted is not None
+                                  else extra_first_dirs_from_env()),
+                      before_week=args.before_week)
     except RuntimeError as error:
         print(json.dumps({"error": str(error)}))
         return 1
