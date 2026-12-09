@@ -82,6 +82,53 @@ def _refuse_old_week(out_dir: Path, start: date) -> bool:
     except OSError:
         prod = False
     return prod and start < PROD_FIRST_WEEK
+
+
+# ★2026-12-09: 過去分の作成 (本番とは別のプロセス) が AirWork に作る口座×週の記録。
+#   10/05 以降の週の欠けを別の置き場に作るとき、本番の受け取りがそのファイルを拾って本番の置き場に
+#   保存すると、夜間の取り込みでユーザーの確認前に HubSpot に入る。本番は、自分が頼んだ週でなく、
+#   この記録にある週のファイルを本番の置き場に保存しない。本番が自分で頼んだ週は従来どおり保存する。
+FOREIGN_WEEKS_FILE = Path(os.environ.get(
+    "AW_BILLING_FOREIGN_WEEKS_FILE",
+    str(Path.home() / "airwork-exports" / "billing_foreign_weeks.json")))
+
+
+def _foreign_key(login_id: str, start: date) -> str:
+    return f"{login_file_tag(login_id)}|{start.isoformat()}"
+
+
+def foreign_weeks(path: Optional[Path] = None) -> set:
+    """過去分の作成が作った (作る) 口座×週。読めなければ空。"""
+    try:
+        return set(json.loads(Path(path or FOREIGN_WEEKS_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def mark_foreign_week(login_id: str, start: date, path: Optional[Path] = None) -> None:
+    """過去分の作成が、AirWork に作る前に呼ぶ。"""
+    p = Path(path or FOREIGN_WEEKS_FILE)
+    keys = foreign_weeks(p)
+    key = _foreign_key(login_id, start)
+    if key in keys:
+        return
+    keys.add(key)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(keys)), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _refuse_foreign_week(out_dir: Path, login_id: str, got: date,
+                         wanted: Optional[date], path: Optional[Path] = None) -> bool:
+    """本番の置き場で、頼んでいない週かつ過去分の作成が作った週なら True。"""
+    try:
+        prod = Path(out_dir).resolve() == DEFAULT_OUT_DIR.resolve()
+    except OSError:
+        prod = False
+    if not prod or got == wanted:
+        return False
+    return _foreign_key(login_id, got) in foreign_weeks(path)
 MANIFEST_NAME = "billing_manifest.json"
 
 # 期間入力欄: 値が `2025/5/2 - 2025/5/31` の形
@@ -433,7 +480,7 @@ async def _job_unit_ready(page) -> bool:
         }"""))
 
 
-async def _download_ready(page, out_dir: Path, login_id: str):
+async def _download_ready(page, out_dir: Path, login_id: str, wanted: Optional[date] = None):
     """完成済みファイルを保存。返り値 (保存パス, 期間開始)。"""
     async with page.expect_download(timeout=60_000) as info:
         if not await _pick_download_link(page):
@@ -451,6 +498,9 @@ async def _download_ready(page, out_dir: Path, login_id: str):
     start = period[0]
     if _refuse_old_week(out_dir, start):
         raise AWNotReadyError(f"古い週のファイル (週 {start.isoformat()}) は本番の置き場に保存しない")
+    if _refuse_foreign_week(out_dir, login_id, start, wanted):
+        raise AWNotReadyError(
+            f"過去分の作成が作った週のファイル (週 {start.isoformat()}) は本番の置き場に保存しない")
     dest = saved_zip_path(out_dir, login_id, start)
     dest.parent.mkdir(parents=True, exist_ok=True)
     await dl.save_as(str(dest))
@@ -464,7 +514,7 @@ async def _create_week(page, out_dir: Path, login_id: str, start: date) -> None:
     # 前の週の完成ファイルが残っていたら、消える前に保存して枠を空ける
     if await _button_visible(page, BTN_DOWNLOAD):
         try:
-            _, got = await _download_ready(page, out_dir, login_id)
+            _, got = await _download_ready(page, out_dir, login_id, wanted=start)
             if got == start:
                 return  # すでに目的の週が完成していた
         except Exception:  # noqa: BLE001
@@ -506,7 +556,7 @@ async def _collect_week(page, out_dir: Path, login_id: str, start: date,
         first = False
         await asyncio.sleep(1.5)
         if await _button_visible(page, BTN_DOWNLOAD) and await _job_unit_ready(page):
-            path, got = await _download_ready(page, out_dir, login_id)
+            path, got = await _download_ready(page, out_dir, login_id, wanted=start)
             if got == start:
                 return path
             raise AWNotReadyError(
