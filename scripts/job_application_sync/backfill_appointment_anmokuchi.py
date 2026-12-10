@@ -142,10 +142,20 @@ def deal_groups(appt_ids: list) -> tuple:
     同じ取引先コードの納品管理PL取引を加える。
     sync_appointment_owner (2026-11-12) と共用する。
     """
-    stat = Counter()
     if not appt_ids:
-        return {}, {}, stat
+        return {}, {}, Counter()
     a2l = _batch_assoc(APPOINTMENT, LISTING, sorted(appt_ids))
+    return groups_from_listings(list(appt_ids), a2l)
+
+
+def groups_from_listings(items: list, a2l: dict) -> tuple:
+    """もの (応募 / 求人) → 求人群 の対応から、もの → 取引群 を決める。deal_groups の本体。
+
+    求人そのものの取引群は items=求人ID・a2l={求人: [求人]} で呼ぶ (2026-12-10 sync_consultant)。
+    """
+    stat = Counter()
+    if not items:
+        return {}, {}, stat
     lids = sorted({l for v in a2l.values() for l in v})
     l2d = _batch_assoc(LISTING, DEAL, lids) if lids else {}
     direct = sorted({d for v in l2d.values() for d in v})
@@ -168,7 +178,7 @@ def deal_groups(appt_ids: list) -> tuple:
     by_code_all = DM.group_by_code(pipeline)
     by_code = DM.group_by_code(deals)
     groups: dict = {}
-    for a in appt_ids:
+    for a in items:
         # ★求人に持ち主コードが判定済み (2026-10-05) なら、その取引群をそのまま使う
         owners = {lowner.get(l) for l in a2l.get(a, [])} - {"", None}
         if len(owners) == 1:
