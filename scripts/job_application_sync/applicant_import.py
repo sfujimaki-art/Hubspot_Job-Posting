@@ -991,9 +991,15 @@ class RealHubSpotClient:
             props.update(deal_current_props(ids, deals))
             props.update(anmokuchi_transfer_props(ids, deals))
             # 担当コンサルタント (文字項目) = 今の契約のコンサル担当の名前。決まらなければ入れない
-            cname = self.get_owner_full_name(consultant_owner_id(ids, deals) or "")
+            cid = consultant_owner_id(ids, deals) or ""
+            cname = self.get_owner_full_name(cid)
             if cname:
                 props["dandangkonsarutanto"] = cname
+            # 応募獲得者 (2026-12-10) = 作成時点のコンサル担当。ユーザー項目なので有効なユーザーだけ
+            #   (無効な ID を入れると応募の作成ごと断られる)。あとで変えない (sync_consultant も空のときだけ)
+            act = self._active_owners() if cid else None
+            if cid and act and cid in act:
+                props["oubo_kakutokusha"] = cid
         return props
 
     def _current_deal_group(self, listing_id: str, media: str, login_id: str,
